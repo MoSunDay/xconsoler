@@ -12,6 +12,7 @@ pub mod ime;
 pub mod keyboard;
 pub mod pointer;
 pub mod runner;
+mod runner_exec;
 mod runner_input_handlers;
 mod runner_shell_handlers;
 pub mod runner_state;
