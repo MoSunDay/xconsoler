@@ -5,13 +5,14 @@ records live in `features/` and are appended below when a task closes.
 
 ## Project snapshot
 
-Dual-mode Rust keyboard launcher — **native Wayland self-drawn pure-CUI
-overlay** (default on Wayland; zero GTK/Qt/Slint/Cairo/Pango/fontconfig-C/X11)
+Cross-platform Rust keyboard launcher — **self-drawn pure-CUI overlay**
+(default on Linux Wayland via `xconsoler-wayland` and local macOS via
+`xconsoler-desktop`; zero GTK/Qt/Slint/AppKit widgets/Cairo/Pango/fontconfig-C)
 plus **terminal TUI fallback** (`ratatui + crossterm`, enabled via `--tui`,
-`--summon`, or when `WAYLAND_DISPLAY` is absent). Ships both as an independent
-1.89 MiB standalone binary (`xconsoler`) and as three reusable Cargo library
-crates embedded directly by hosts such as `linuxrui` (`m0-xconsoler`). Store is
-`store.json` (schema v6, seeds `br` / `cd` / `app` / `pw`).
+`--summon`, SSH, or headless sessions). Ships both as an independent 1.9 MiB
+Linux / native macOS standalone binary (`xconsoler`) and as reusable Cargo
+library crates embedded directly by hosts such as `linuxrui` (`m0-xconsoler`).
+Store is `store.json` (schema v6, seeds `br` / `cd` / `app` / `pw`).
 
 ## Workspace & module map
 
@@ -20,25 +21,34 @@ crates embedded directly by hosts such as `linuxrui` (`m0-xconsoler`). Store is
   `textedit.rs`, `app.rs` / `run.rs` / `exec.rs`, `matcher.rs` + live
   `matcher_app.rs` (`Candidate::App` + inline ghost completion), pluggable
   `hooks.rs` (`PlatformHooks`, `AppCandidateMeta`, `build_app_meta`),
-  Wayland-first `clipboard.rs` (`arboard` optional behind `arboard-fallback`),
-  `settings/` + `settings/pointer.rs`, `storage/`, `plugins/` (`pw`).
+  cross-platform `ipc.rs` (`xc-ipc-1` session Unix socket), Wayland/macOS-first
+  `clipboard.rs` (`pbcopy`/`pbpaste` on macOS, `arboard` optional behind
+  `arboard-fallback`), `settings/` + `settings/pointer.rs`, `storage/`, `plugins/` (`pw`).
 - `crates/xconsoler-cui/` — zero-system-widget self-drawn pure-CUI scene engine:
   `theme.rs` (`kanagawa_wave`, `glass_dark`, `glass_light`), declarative
   `scene.rs` / `layout.rs` (`CuiScene`, `DrawOp`, `HitZone`), pure-Rust
-  `fontdb + ab_glyph` font stack (`font_discover.rs`, `font.rs`), premultiplied
-  `Argb8888` SDF software rasterizer (`raster.rs`, HiDPI 1x..4x), and views
+  `fontdb + ab_glyph` font stack (`font_discover.rs` covering Linux + macOS
+  `SFMono`/`Menlo`/`PingFang`, `font.rs`), premultiplied `Argb8888` SDF
+  software rasterizer (`raster.rs`, HiDPI 1x..4x), shared pure interaction
+  controller (`interaction.rs`, `pointer_interaction.rs`), and views
   (`views/{chrome,prompt,list,list_model,status,settings,settings_rows,settings_form}.rs`).
-- `crates/xconsoler-wayland/` — pure-Rust Wayland runtime host: Layer-Shell
-  `Overlay` + XDG `Window` surfaces (`surface.rs`, `shm_swapchain.rs`,
-  `ext_background_effect_v1`, `SurfaceHooks`), 1×1 transparent click-outside
-  `xconsoler-dismiss` backdrop (`backdrop.rs`), per-session single-instance
-  Unix socket `xconsoler-<display>.sock` (`singleton.rs`, `xc-ipc-1`),
+- `crates/xconsoler-wayland/` — Linux-only (`#![cfg(target_os = "linux")]`)
+  pure-Rust Wayland runtime host: Layer-Shell `Overlay` + XDG `Window` surfaces
+  (`surface.rs`, `shm_swapchain.rs`, `ext_background_effect_v1`, `SurfaceHooks`),
+  1×1 transparent click-outside `xconsoler-dismiss` backdrop (`backdrop.rs`),
+  `calloop` wrapper over `xconsoler_core::ipc` (`singleton.rs`),
   `xdg-activation-v1` fresh token driver (`activation.rs`), `zwp_text_input_v3`
   IME (`ime.rs`), xkb/pointer/touch input (`keyboard.rs`, `pointer.rs`),
   off-thread execution (`async_exec.rs`, `runner_exec.rs`), and zero-polling
   `calloop` runner (`runner.rs`, `runner_state.rs`, `HostSignal`).
+- `crates/xconsoler-desktop/` — macOS / cross-platform native self-drawn pure-CUI
+  window host (`winit 0.30` + `softbuffer 0.4`, zero system widgets; macOS
+  `ActivationPolicy::Accessory` overlay, Retina HiDPI, `NSTextInputClient` IME,
+  `Cmd+V`/`Option-as-Alt` parity in `keys.rs`, `Argb8888`->RGB32 blitter in
+  `blit.rs`, `runner.rs` + `events.rs`). Delegated 100% to `xconsoler-cui` and
+  `xconsoler-core::ipc`; omitted from Linux release binary via target-gated dep.
 - `src/` — root standalone multi-mode binary (`Cargo.toml` features
-  `default = ["tui", "wayland"]`): `cli.rs` (preserves all legacy flags and
+  `default = ["tui", "gui"]`): `cli.rs` (preserves all legacy flags and
   adds `--gui`/`--tui`/`--toggle`/`--dismiss`/`--settings`/`--mode`/`--theme`/
   `--app-id`/`--close-on-focus-loss`/`--inject-*`), `tui_runner.rs`, `main.rs`,
   plus TUI render/fit modules gated behind `#[cfg(feature = "tui")]`.

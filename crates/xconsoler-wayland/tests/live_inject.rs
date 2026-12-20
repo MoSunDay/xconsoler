@@ -2,6 +2,8 @@
 //! `--inject-text` preedit/focus-loss/commit) against the active Wayland
 //! compositor using an isolated temp `store.json`.
 
+#![cfg(target_os = "linux")]
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 

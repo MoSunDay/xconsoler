@@ -16,6 +16,7 @@ pub mod history;
 pub mod hooks;
 pub mod ime;
 pub mod input;
+pub mod ipc;
 pub mod keyspec;
 pub mod launch;
 pub mod matcher;

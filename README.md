@@ -3,41 +3,42 @@
 </p>
 
 <p align="center">
-  <em>A zero-widget self-drawn pure-CUI keyboard launcher for Wayland &amp; terminal.</em>
+  <em>A zero-widget self-drawn pure-CUI keyboard launcher for Linux (Wayland), macOS, &amp; terminal.</em>
 </p>
 
-`xconsoler` is a fast, pure-Rust keyboard launcher with **two first-class frontends**
-sharing one core and one `store.json` (schema v6):
+`xconsoler` is a fast, pure-Rust keyboard launcher with **cross-platform self-drawn
+pure-CUI parity on Linux &amp; macOS** plus a **terminal TUI fallback**, sharing
+one core, one renderer, one interaction controller, and one `store.json` (schema v6):
 
-- **Native Wayland self-drawn pure-CUI overlay** (default when `WAYLAND_DISPLAY`
-  is set): draws every frame directly to `wl_shm` via pure-Rust `fontdb + ab_glyph`
-  + SDF rounded geometry — **zero GTK, Qt, Slint, Cairo, Pango, fontconfig-C, or
-  X11 widget toolkits** (~1.9 MiB release binary, zero idle polling). Includes
-  native `zwp_text_input_v3` Chinese IME composition protection, `xdg-activation-v1`
-  focus tokens, live desktop app search with pinyin initials, click-outside
-  dismissal, and interactive `/settings`.
-- **Terminal TUI fallback** (`--tui`, `--summon`, SSH, or non-Wayland sessions)
+- **Native self-drawn pure-CUI overlay** (default on Linux Wayland and local macOS):
+  draws every frame directly via pure-Rust `fontdb + ab_glyph` + SDF rounded
+  geometry — **zero GTK, Qt, Slint, AppKit widgets, Cairo, Pango, or fontconfig-C**
+  (~1.9 MiB Linux release binary, zero idle polling). Includes native IME
+  composition protection (`zwp_text_input_v3` on Linux, `NSTextInputClient` on
+  macOS), live app search with pinyin initials, click-outside dismissal,
+  `--toggle`/`--dismiss`/`--settings` single-instance IPC, and interactive `/settings`.
+- **Terminal TUI fallback** (`--tui`, `--summon`, SSH, or headless sessions)
   built on [ratatui](https://ratatui.rs) + crossterm.
 
-It also exposes three clean workspace library crates (`xconsoler-core`,
-`xconsoler-cui`, `xconsoler-wayland`) so Wayland desktop shells (such as
-`linuxrui`'s `m0-xconsoler`) can embed it directly as a Cargo dependency without
-forking code.
+It also exposes four clean workspace library crates (`xconsoler-core`,
+`xconsoler-cui`, `xconsoler-wayland`, `xconsoler-desktop`) so Wayland desktop
+shells (such as `linuxrui`'s `m0-xconsoler`) can embed it directly as a Cargo
+dependency without forking code.
 
 ## Build & run
 
 ```sh
-cargo build --release                      # ~1.9 MiB binary (Wayland CUI + TUI)
-cargo build --release --no-default-features --features wayland  # Wayland CUI only
+cargo build --release                      # Linux Wayland CUI (~1.9 MiB) or macOS pure-CUI + TUI
+cargo build --release --no-default-features --features gui      # Pure-CUI GUI only (Linux/macOS)
 cargo build --release --no-default-features --features tui      # TUI only
 sudo cp target/release/xconsoler /usr/local/bin/
 
-# Wayland self-drawn CUI overlay (default when WAYLAND_DISPLAY is set)
-xconsoler --toggle --close-on-focus-loss   # single-instance toggle via xconsoler-<display>.sock
+# Self-drawn CUI overlay (default on Linux Wayland and local macOS)
+xconsoler --toggle --close-on-focus-loss   # single-instance toggle via session Unix socket
 xconsoler --dismiss                        # dismiss running overlay (never spawns)
 xconsoler --settings                       # open directly into self-drawn /settings
 xconsoler --gui --theme glass-dark         # kanagawa | glass-dark | glass-light
-xconsoler --gui --mode window              # xdg_toplevel window instead of layer-shell overlay
+xconsoler --gui --mode window              # regular window instead of frameless floating overlay
 
 # Terminal TUI & headless CLI (100% legacy-compatible)
 xconsoler --tui                            # force terminal TUI even under Wayland

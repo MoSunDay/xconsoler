@@ -85,7 +85,7 @@ pub fn copy(text: &str) -> Result<(), String> {
             let _ = replace_and_spawn_server(text);
             Ok(())
         }
-        ClipboardBackend::Macos => set_text_arboard(text).map_err(|e| describe(backend, e)),
+        ClipboardBackend::Macos => copy_macos(text).map_err(|e| describe(backend, e)),
     }
 }
 
@@ -96,9 +96,8 @@ pub fn read_text() -> Result<String, String> {
     match backend {
         ClipboardBackend::Headless => Err(describe(backend, "no graphical session".to_string())),
         ClipboardBackend::Wayland => read_wayland().map_err(|e| describe(backend, e)),
-        ClipboardBackend::X11 | ClipboardBackend::Macos => {
-            get_text_arboard().map_err(|e| describe(backend, e))
-        }
+        ClipboardBackend::X11 => get_text_arboard().map_err(|e| describe(backend, e)),
+        ClipboardBackend::Macos => read_macos().map_err(|e| describe(backend, e)),
     }
 }
 
@@ -108,6 +107,44 @@ pub fn serve() {
     let mut text = String::new();
     let _ = std::io::stdin().read_to_string(&mut text);
     let _ = hold(&text);
+}
+
+fn copy_macos(text: &str) -> Result<(), String> {
+    if try_pbcopy(text).is_ok() {
+        return Ok(());
+    }
+    set_text_arboard(text)
+}
+
+fn try_pbcopy(text: &str) -> Result<(), String> {
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("pbcopy exited with {status}"))
+    }
+}
+
+fn read_macos() -> Result<String, String> {
+    if let Ok(out) = Command::new("pbpaste")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8(out.stdout).map_err(|e| e.to_string());
+        }
+    }
+    get_text_arboard()
 }
 
 fn copy_wayland(text: &str) -> Result<(), String> {

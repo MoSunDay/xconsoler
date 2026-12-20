@@ -1,18 +1,24 @@
-//! Unified standalone `xconsoler` binary entry point:
+//! Unified cross-platform standalone `xconsoler` binary entry point:
 //! 1. Headless CLI commands (`--help`, `--internal-clipboard-serve`, `--set-*`,
-//!    `--print-*`) always run without requiring a TTY or Wayland compositor.
-//! 2. Explicit `--tui`, `--summon`, or non-Wayland sessions run the terminal
+//!    `--print-*`) always run without requiring a TTY or display server.
+//! 2. Explicit `--tui`, `--summon`, or non-graphical sessions run the terminal
 //!    TUI ([`tui_runner`]).
-//! 3. Graphical Wayland sessions (or `--gui` / `--toggle` / `--dismiss`) run
-//!    the zero-system-widget self-drawn CUI overlay via `xconsoler-wayland`.
+//! 3. Local graphical sessions (or `--gui` / `--toggle` / `--dismiss` /
+//!    `--settings`) run the zero-system-widget self-drawn pure-CUI overlay:
+//!    - Linux: `xconsoler-wayland` (native Layer-Shell / XDG `wl_shm`)
+//!    - macOS: `xconsoler-desktop` (native Cocoa `NSWindow` + `softbuffer` +
+//!      `NSTextInputClient` IME)
+//!
+//! Both hosts share 100% of `xconsoler-core`, `xconsoler-core::ipc`,
+//! `xconsoler-cui`, and `xconsoler-cui::interaction`.
 
 mod cli;
 #[cfg(feature = "tui")]
 mod tui_runner;
 
 use cli::{
-    parse_args, run_print_app, run_print_bind, run_print_pass, run_print_rows, run_set_command_key,
-    run_set_wake_key, select_frontend, Cli, Frontend, USAGE,
+    has_graphical_session, parse_args, run_print_app, run_print_bind, run_print_pass,
+    run_print_rows, run_set_command_key, run_set_wake_key, select_frontend, Cli, Frontend, USAGE,
 };
 
 fn main() {
@@ -58,11 +64,8 @@ fn main() {
         run_print_pass(&spec);
     }
 
-    let has_wayland = std::env::var_os("WAYLAND_DISPLAY")
-        .is_some_and(|v| !v.is_empty());
-
-    match select_frontend(&cli, has_wayland) {
-        Frontend::WaylandGui => run_wayland_gui(&cli),
+    match select_frontend(&cli, has_graphical_session()) {
+        Frontend::Gui => run_gui(&cli),
         Frontend::Tui => run_terminal_tui(&cli),
     }
 }
@@ -74,30 +77,39 @@ fn run_terminal_tui(cli: &Cli) -> ! {
 
 #[cfg(not(feature = "tui"))]
 fn run_terminal_tui(_cli: &Cli) -> ! {
-    eprintln!("xconsoler: built without `tui` feature; pass --gui on Wayland");
+    eprintln!("xconsoler: built without `tui` feature; pass --gui");
     std::process::exit(2);
 }
 
-#[cfg(feature = "wayland")]
-fn run_wayland_gui(cli: &Cli) -> ! {
-    use std::path::PathBuf;
+#[cfg(any(
+    all(target_os = "linux", feature = "wayland"),
+    all(not(target_os = "linux"), feature = "desktop")
+))]
+fn resolve_theme(choice: cli::ThemeChoice) -> xconsoler_cui::CuiTheme {
     use cli::ThemeChoice;
     use xconsoler_cui::{glass_dark, glass_light, kanagawa_wave};
-    use xconsoler_wayland::singleton::{self, Acquisition, Intent, IpcRequest};
-    use xconsoler_wayland::{default_runtime_config, run_overlay, SurfaceMode};
+    match choice {
+        ThemeChoice::Kanagawa => kanagawa_wave(),
+        ThemeChoice::GlassDark => glass_dark(84, true),
+        ThemeChoice::GlassLight => glass_light(88, true),
+    }
+}
 
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let display = std::env::var("WAYLAND_DISPLAY").ok();
-    let sock = singleton::socket_path(runtime_dir, display.as_deref());
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+#[cfg(any(
+    all(target_os = "linux", feature = "wayland"),
+    all(not(target_os = "linux"), feature = "desktop")
+))]
+fn handle_ipc_or_acquire(cli: &Cli, token: Option<String>) -> Option<xconsoler_core::ipc::Owner> {
+    use xconsoler_core::ipc::{self, Acquisition, Intent, IpcRequest};
 
+    let sock = ipc::default_socket_path();
     if cli.dismiss {
         if let Some(path) = sock.as_deref() {
             let req = IpcRequest {
                 intent: Intent::Dismiss,
                 token,
             };
-            if let Err(e) = singleton::send_if_running(path, &req) {
+            if let Err(e) = ipc::send_if_running(path, &req) {
                 eprintln!("xconsoler: dismiss failed: {e}");
                 std::process::exit(1);
             }
@@ -107,31 +119,34 @@ fn run_wayland_gui(cli: &Cli) -> ! {
 
     // Scripted injection tests run isolated without grabbing the user's live socket.
     let isolated_test = cli.inject_keys.is_some() || cli.inject_text.is_some();
-    let singleton_owner = if isolated_test {
-        None
-    } else if let Some(path) = sock.as_deref() {
-        let intent = if cli.settings {
-            Intent::Settings
-        } else if cli.toggle {
-            Intent::Toggle
-        } else {
-            Intent::Show
-        };
-        let req = IpcRequest {
-            intent,
-            token: token.clone(),
-        };
-        match singleton::acquire(path, &req) {
-            Ok(Acquisition::Owner(owner)) => Some(owner),
-            Ok(Acquisition::Forwarded) => std::process::exit(0),
-            Err(e) => {
-                eprintln!("xconsoler: singleton warning: {e}");
-                None
-            }
-        }
+    if isolated_test {
+        return None;
+    }
+    let path = sock.as_deref()?;
+    let intent = if cli.settings {
+        Intent::Settings
+    } else if cli.toggle {
+        Intent::Toggle
     } else {
-        None
+        Intent::Show
     };
+    let req = IpcRequest { intent, token };
+    match ipc::acquire(path, &req) {
+        Ok(Acquisition::Owner(owner)) => Some(owner),
+        Ok(Acquisition::Forwarded) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("xconsoler: singleton warning: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn run_gui(cli: &Cli) -> ! {
+    use xconsoler_wayland::{default_runtime_config, run_overlay, SurfaceMode};
+
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    let singleton_owner = handle_ipc_or_acquire(cli, token.clone());
 
     let mut cfg = default_runtime_config(cli.store.clone());
     cfg.surface.mode = if cli.mode == "window" {
@@ -140,11 +155,7 @@ fn run_wayland_gui(cli: &Cli) -> ! {
         SurfaceMode::Overlay
     };
     cfg.surface.app_id = cli.app_id.clone();
-    cfg.theme = match cli.theme {
-        ThemeChoice::Kanagawa => kanagawa_wave(),
-        ThemeChoice::GlassDark => glass_dark(84, true),
-        ThemeChoice::GlassLight => glass_light(88, true),
-    };
+    cfg.theme = resolve_theme(cli.theme);
     cfg.surface.blur = cfg.theme.palette.blur;
     cfg.close_on_focus_loss = cli.close_on_focus_loss;
     cfg.initial_settings = cli.settings;
@@ -163,8 +174,34 @@ fn run_wayland_gui(cli: &Cli) -> ! {
     }
 }
 
-#[cfg(not(feature = "wayland"))]
-fn run_wayland_gui(_cli: &Cli) -> ! {
-    eprintln!("xconsoler: built without `wayland` feature; use --tui");
+#[cfg(all(not(target_os = "linux"), feature = "desktop"))]
+fn run_gui(cli: &Cli) -> ! {
+    use xconsoler_desktop::{default_desktop_config, run_desktop};
+
+    let singleton_owner = handle_ipc_or_acquire(cli, None);
+
+    let mut cfg = default_desktop_config(cli.store.clone());
+    cfg.title = cli.app_id.clone();
+    cfg.overlay_mode = cli.mode != "window";
+    cfg.theme = resolve_theme(cli.theme);
+    cfg.close_on_focus_loss = cli.close_on_focus_loss;
+    cfg.initial_settings = cli.settings;
+    cfg.singleton_owner = singleton_owner;
+
+    match run_desktop(cfg) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("xconsoler: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "wayland"),
+    all(not(target_os = "linux"), feature = "desktop")
+)))]
+fn run_gui(_cli: &Cli) -> ! {
+    eprintln!("xconsoler: built without a GUI feature for this OS; use --tui");
     std::process::exit(2);
 }

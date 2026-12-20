@@ -1,3 +1,9 @@
+use xconsoler_core::ime::{self, DismissOutcome};
+use xconsoler_core::input::{PointerButton, PointerEvent};
+use xconsoler_core::platform::Platform;
+use xconsoler_core::state;
+use xconsoler_cui::HitTarget;
+
 use super::*;
 use xconsoler_core::history;
 use xconsoler_core::storage::Store;

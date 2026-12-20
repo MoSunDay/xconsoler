@@ -1,5 +1,6 @@
-//! Command-line parsing, frontend routing (`--gui` / `--tui` / Wayland auto),
-//! and fully headless subcommands (`--set-*`, `--print-*`).
+//! Command-line parsing, cross-platform frontend routing (`--gui` / `--tui` /
+//! graphical session auto-detection on Linux Wayland & macOS), and fully
+//! headless subcommands (`--set-*`, `--print-*`).
 
 use std::path::{Path, PathBuf};
 
@@ -18,20 +19,20 @@ xconsoler — self-drawn pure-CUI launcher & terminal command bar
 USAGE:
     xconsoler [OPTIONS]
 
-GUI / WAYLAND OPTIONS:
-    --gui                 force self-drawn pure-CUI Wayland overlay
+GUI OPTIONS (Linux Wayland & macOS self-drawn pure-CUI):
+    --gui                 force self-drawn pure-CUI overlay (Linux/macOS)
     --tui                 force terminal TUI mode
     --toggle              single-instance toggle (open if closed, dismiss if open)
     --dismiss             dismiss active overlay if running and exit 0
     --settings            open directly on the /settings page
     --mode <overlay|window>
-                          Wayland surface mode (default: overlay)
+                          surface mode (default: overlay)
     --close-on-focus-loss close overlay when keyboard focus leaves (IME-safe)
     --theme <kanagawa|glass-dark|glass-light>
                           CUI color theme preset (default: kanagawa)
-    --app-id <id>         Wayland layer namespace / XDG app_id (default: xconsoler)
-    --inject-keys <spec>  scripted key sequence for automated testing
-    --inject-text <spec>  scripted IME preedit/commit sequence for testing
+    --app-id <id>         Wayland app_id / window title identifier (default: xconsoler)
+    --inject-keys <spec>  scripted key sequence for automated testing (Linux)
+    --inject-text <spec>  scripted IME preedit/commit sequence for testing (Linux)
     --inject-delay-ms <n> initial delay before scripted injection (default: 80)
 
 LEGACY / TUI / HEADLESS OPTIONS:
@@ -52,7 +53,7 @@ LEGACY / TUI / HEADLESS OPTIONS:
 /// Target frontend selected after headless flags are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Frontend {
-    WaylandGui,
+    Gui,
     Tui,
 }
 
@@ -92,10 +93,42 @@ pub struct Cli {
     pub inject_delay_ms: u64,
 }
 
-/// Pure routing decision between self-drawn Wayland CUI and terminal TUI:
-/// `--tui` wins explicitly; explicit GUI/IPC/inject flags select Wayland GUI;
-/// `--summon` or absent `WAYLAND_DISPLAY` routes to TUI; otherwise Wayland GUI.
-pub fn select_frontend(cli: &Cli, has_wayland: bool) -> Frontend {
+/// Pure graphical-session detector shared across Linux and macOS:
+/// - macOS: graphical unless invoked over an SSH session (`SSH_CONNECTION`/`SSH_TTY`).
+/// - Linux: graphical when `WAYLAND_DISPLAY` is set and non-empty.
+pub fn has_graphical_session_for(
+    is_macos: bool,
+    wayland_display: Option<&str>,
+    ssh_connection: Option<&str>,
+    ssh_tty: Option<&str>,
+) -> bool {
+    if is_macos {
+        let over_ssh = ssh_connection.is_some_and(|s| !s.trim().is_empty())
+            || ssh_tty.is_some_and(|s| !s.trim().is_empty());
+        !over_ssh
+    } else {
+        wayland_display.is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
+/// Inspect the current OS & environment to determine whether a local graphical
+/// pure-CUI session is available.
+pub fn has_graphical_session() -> bool {
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let ssh_conn = std::env::var("SSH_CONNECTION").ok();
+    let ssh_tty = std::env::var("SSH_TTY").ok();
+    has_graphical_session_for(
+        cfg!(target_os = "macos"),
+        wayland.as_deref(),
+        ssh_conn.as_deref(),
+        ssh_tty.as_deref(),
+    )
+}
+
+/// Pure routing decision between self-drawn pure-CUI GUI and terminal TUI:
+/// `--tui` wins explicitly; explicit GUI/IPC/inject flags select GUI;
+/// `--summon` or non-graphical sessions route to TUI; otherwise GUI.
+pub fn select_frontend(cli: &Cli, has_gui_session: bool) -> Frontend {
     if cli.tui {
         return Frontend::Tui;
     }
@@ -106,12 +139,12 @@ pub fn select_frontend(cli: &Cli, has_wayland: bool) -> Frontend {
         || cli.inject_keys.is_some()
         || cli.inject_text.is_some();
     if wants_gui {
-        return Frontend::WaylandGui;
+        return Frontend::Gui;
     }
-    if cli.summon || !has_wayland {
+    if cli.summon || !has_gui_session {
         Frontend::Tui
     } else {
-        Frontend::WaylandGui
+        Frontend::Gui
     }
 }
 

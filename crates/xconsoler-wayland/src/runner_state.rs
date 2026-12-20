@@ -16,17 +16,15 @@ use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface, wl_
 use wayland_client::{Connection, QueueHandle};
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
-use xconsoler_core::action::{self, Action};
 use xconsoler_core::app as core_app;
 use xconsoler_core::clipboard;
 use xconsoler_core::hooks::{AppCandidateMeta, PlatformHooks};
-use xconsoler_core::ime::{self, DismissOutcome, SubmitOutcome};
-use xconsoler_core::input::{ImeEvent, KeyCode, KeyPress};
+use xconsoler_core::ime::DismissOutcome;
+use xconsoler_core::input::{ImeEvent, KeyPress};
 use xconsoler_core::platform::Platform;
-use xconsoler_core::settings;
-use xconsoler_core::settings_apply;
-use xconsoler_core::state::{App, Mode};
+use xconsoler_core::state::App;
 use xconsoler_cui::{
+    apply_focus_change, apply_ipc_intent, apply_key_press, apply_paste as cui_apply_paste,
     build_scene, measure_window_size, CuiFontStack, CuiScene, CuiTheme, CuiViewState,
 };
 
@@ -37,7 +35,7 @@ use crate::ime::{self as wl_ime, ImeDriver};
 use crate::keyboard::KeyboardAction;
 use crate::pointer;
 pub use crate::runner_exec::{complete_pending_activation, dispatch_execute};
-use crate::singleton::{self, IpcRequest, IpcResolution, Owner};
+use crate::singleton::{IpcRequest, Owner};
 use crate::surface::{self, PopupSurface, PresentOutcome, SurfaceHooks};
 
 /// External live-reload messages pushed into the `calloop` loop by a host
@@ -169,110 +167,26 @@ pub fn handle_keyboard_action(st: &mut WaylandState, act: KeyboardAction) {
 }
 
 fn apply_paste(st: &mut WaylandState, text: &str) {
-    match &mut st.app.mode {
-        Mode::Normal => {
-            core_app::apply_with_hooks(
-                &mut st.app,
-                Action::PasteText(text.to_string()),
-                st.platform,
-                &st.store_path,
-                &st.hooks,
-                None,
-            );
-        }
-        Mode::Settings(s) => {
-            **s = settings::insert_form_text(s, text);
-        }
-    }
+    let _ = cui_apply_paste(&mut st.app, text, st.platform, &st.store_path, &st.hooks);
 }
 
 fn handle_key_press(st: &mut WaylandState, kp: KeyPress) {
-    // Protect active IME preedit on Esc / Enter before handing to xconsoler-core.
-    if kp.code == KeyCode::Esc && ime::is_composing(&st.view.ime) {
-        commit_active_preedit(st);
+    let out = apply_key_press(
+        &mut st.app,
+        &mut st.view,
+        kp,
+        st.platform,
+        &st.store_path,
+        &st.hooks,
+    );
+    if out.dirty {
         st.dirty = true;
-        return;
     }
-    if kp.code == KeyCode::Enter {
-        let preedit = st.view.ime.preedit.clone();
-        let (next_ime, outcome) = ime::on_submit(&st.view.ime);
-        st.view.ime = next_ime;
-        if outcome == SubmitOutcome::CommitPreedit {
-            if !preedit.is_empty() {
-                let _ = core_app::apply_ime(
-                    &mut st.app,
-                    &ime::ImeState::default(),
-                    &ImeEvent::Commit(preedit),
-                );
-            }
-            st.dirty = true;
-            return;
-        }
+    if out.trigger_execute {
+        dispatch_execute(st);
     }
-
-    if matches!(st.app.mode, Mode::Settings(_)) {
-        settings_apply::apply(&mut st.app, kp, &st.store_path);
-        st.dirty = true;
-        if st.app.quit {
-            request_quit(st, 0);
-        }
-        return;
-    }
-
-    let act = action::on_key(&st.app, kp);
-    match act {
-        Action::Execute => dispatch_execute(st),
-        Action::QuickSelect(n) => {
-            if st.app.palette.is_some() {
-                core_app::apply_with_hooks(
-                    &mut st.app,
-                    Action::QuickSelect(n),
-                    st.platform,
-                    &st.store_path,
-                    &st.hooks,
-                    None,
-                );
-                st.dirty = true;
-                if st.app.quit {
-                    request_quit(st, 0);
-                }
-            } else if n > 0 {
-                let idx = usize::from(n - 1);
-                if idx < xconsoler_core::state::candidates(&st.app).len() {
-                    st.app.cursor = idx;
-                    dispatch_execute(st);
-                }
-            }
-        }
-        Action::Dismiss | Action::Quit | Action::ToggleBar => {
-            request_quit(st, 0);
-        }
-        other => {
-            core_app::apply_with_hooks(
-                &mut st.app,
-                other,
-                st.platform,
-                &st.store_path,
-                &st.hooks,
-                None,
-            );
-            st.dirty = true;
-            if st.app.quit {
-                request_quit(st, 0);
-            }
-        }
-    }
-}
-
-fn commit_active_preedit(st: &mut WaylandState) {
-    let pre = st.view.ime.preedit.clone();
-    st.view.ime = ime::ImeState::default();
-    if !pre.is_empty() {
-        let _ = core_app::apply_ime(
-            &mut st.app,
-            &ime::ImeState::default(),
-            &ImeEvent::Commit(pre),
-        );
+    if out.quit {
+        request_quit(st, 0);
     }
 }
 
@@ -287,22 +201,18 @@ pub fn handle_focus_change(st: &mut WaylandState, has_focus: bool) {
     let had = st.had_keyboard_focus;
     st.keyboard_focus = has_focus;
     st.had_keyboard_focus = has_focus;
-    let pre = st.view.ime.preedit.clone();
-    let (next_ime, outcome) = ime::on_focus_loss(&st.view.ime, had, has_focus, st.close_on_focus_loss);
-    st.view.ime = next_ime;
-    match outcome {
-        DismissOutcome::CommitPreedit => {
-            if !pre.is_empty() {
-                let _ = core_app::apply_ime(
-                    &mut st.app,
-                    &ime::ImeState::default(),
-                    &ImeEvent::Commit(pre),
-                );
-            }
-            st.dirty = true;
-        }
-        DismissOutcome::Close => request_quit(st, 0),
-        DismissOutcome::KeepOpen => {}
+    let out = apply_focus_change(
+        &mut st.app,
+        &mut st.view,
+        had,
+        has_focus,
+        st.close_on_focus_loss,
+    );
+    if out.dirty {
+        st.dirty = true;
+    }
+    if out.quit {
+        request_quit(st, 0);
     }
 }
 
@@ -311,22 +221,18 @@ pub fn handle_ipc_request(st: &mut WaylandState, req: IpcRequest) {
     if let Some(tok) = req.token {
         st.forwarded_token = Some(tok);
     }
-    match singleton::resolve_intent(req.intent, st.quit_code.is_some()) {
-        IpcResolution::Dismiss { ime_safe } => {
-            if ime_safe && ime::is_composing(&st.view.ime) {
-                commit_active_preedit(st);
-                st.dirty = true;
-            } else {
-                request_quit(st, 0);
-            }
-        }
-        IpcResolution::OpenSettings => {
-            st.app.palette = None;
-            st.app.mode = Mode::Settings(Box::new(settings::new_for(st.platform)));
-            st.view.scroll_offset = 0;
-            st.dirty = true;
-        }
-        IpcResolution::ShowDedup | IpcResolution::Dropped => {}
+    let out = apply_ipc_intent(
+        &mut st.app,
+        &mut st.view,
+        req.intent,
+        st.platform,
+        st.quit_code.is_some(),
+    );
+    if out.dirty {
+        st.dirty = true;
+    }
+    if out.quit {
+        request_quit(st, 0);
     }
 }
 

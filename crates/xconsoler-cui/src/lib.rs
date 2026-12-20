@@ -7,7 +7,9 @@
 
 pub mod font;
 pub mod font_discover;
+pub mod interaction;
 pub mod layout;
+pub mod pointer_interaction;
 pub mod raster;
 pub mod scene;
 pub mod theme;
@@ -16,6 +18,10 @@ pub mod views;
 pub use font::{
     discover_font_paths, elide_to_px, from_font_paths, load_system_fonts, measure_text, shape_line,
     system_font_dirs, x_to_char_index, CuiFontStack, PositionedGlyph, ShapedLine,
+};
+pub use interaction::{
+    apply_focus_change, apply_ipc_intent, apply_key_press, apply_paste, apply_pointer,
+    commit_active_preedit, handle_backdrop_dismiss, PointerOutcome,
 };
 pub use layout::{
     compute_bar_metrics, compute_settings_metrics, hit_test, measure_window_size, scroll_window,

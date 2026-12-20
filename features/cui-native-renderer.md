@@ -15,10 +15,11 @@ pure-Rust library crates plus a unified root binary.
 ## Workspace Boundaries
 
 ```
-crates/xconsoler-core     (zero UI/toolkit deps; pure state, input, IME, matching, hooks)
-crates/xconsoler-cui      (zero GTK/Qt/Slint/Cairo/Pango/fontconfig-C; pure-Rust fontdb + ab_glyph + SDF rasterizer)
-crates/xconsoler-wayland  (pure-Rust SCTK/calloop Layer-Shell + XDG + backdrop + IME + xdg-activation-v1 + IPC)
-src/                      (root `xconsoler` binary: Wayland CUI default + `--tui`/`--summon` fallback)
+crates/xconsoler-core     (zero UI/toolkit deps; pure state, input, IME, matching, hooks, cross-platform IPC)
+crates/xconsoler-cui      (zero GTK/Qt/Slint/AppKit widgets; pure-Rust fontdb + ab_glyph + SDF rasterizer + shared interaction)
+crates/xconsoler-wayland  (Linux-only pure-Rust SCTK/calloop Layer-Shell + XDG + backdrop + IME + xdg-activation-v1)
+crates/xconsoler-desktop  (macOS/cross-platform winit + softbuffer pure-CUI window host, zero system UI widgets)
+src/                      (root `xconsoler` binary: Linux Wayland & macOS pure-CUI default + `--tui`/`--summon` fallback)
 ```
 
 - **Hard isolation rule**: `xconsoler` NEVER depends on `linuxrui` or any
@@ -87,7 +88,10 @@ Embedded hosts customize behavior purely through data & closures passed to
 
 ## Verification
 
-- `cargo test --workspace` (539+ tests including `visual_snapshots` 6-scenario
-  2x HiDPI PNG assertions, `live_inject` Wayland input/IME, and `standalone_cli`)
-- `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings)
-- `cargo check --no-default-features --features tui` & `--features wayland`
+- `cargo test --workspace` (544 tests including `macos_and_linux_produce_identical_cui_geometry_and_interactions`,
+  `visual_snapshots` 6-scenario 2x HiDPI PNG assertions, `live_inject` Wayland
+  input/IME, `xconsoler-desktop` key/blitter tests, and `standalone_cli`)
+- `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings on Linux)
+- `cargo clippy --workspace --target aarch64-apple-darwin -- -D warnings` (0 warnings on macOS Apple Silicon)
+- `cargo clippy --workspace --target x86_64-apple-darwin -- -D warnings` (0 warnings on macOS Intel)
+- `cargo check --no-default-features --features tui|wayland|gui`

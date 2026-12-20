@@ -1,7 +1,7 @@
 pub use xconsoler_core::{
     action, alias, app, app_colon, bookmarks, clipboard, colon, commands, exec, fuzzy, history,
-    hooks, ime, input, keyspec, launch, matcher, matcher_app, platform, plugins, run, settings,
-    settings_apply, settings_form, state, storage, textedit,
+    hooks, ime, input, ipc, keyspec, launch, matcher, matcher_app, platform, plugins, run,
+    settings, settings_apply, settings_form, state, storage, textedit,
 };
 
 #[cfg(feature = "tui")]

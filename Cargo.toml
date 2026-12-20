@@ -5,6 +5,7 @@ members = [
     "crates/xconsoler-core",
     "crates/xconsoler-cui",
     "crates/xconsoler-wayland",
+    "crates/xconsoler-desktop",
 ]
 
 [package]
@@ -17,17 +18,24 @@ name = "xconsoler"
 path = "src/lib.rs"
 
 [features]
-default = ["tui", "wayland"]
+default = ["tui", "gui"]
 tui = ["dep:ratatui", "dep:crossterm"]
+gui = ["wayland", "desktop"]
 wayland = ["dep:xconsoler-cui", "dep:xconsoler-wayland"]
+desktop = ["dep:xconsoler-cui", "dep:xconsoler-desktop"]
 
 [dependencies]
 xconsoler-core = { path = "crates/xconsoler-core" }
 xconsoler-cui = { path = "crates/xconsoler-cui", optional = true }
-xconsoler-wayland = { path = "crates/xconsoler-wayland", optional = true }
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
 anyhow = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+xconsoler-wayland = { path = "crates/xconsoler-wayland", optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+xconsoler-desktop = { path = "crates/xconsoler-desktop", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

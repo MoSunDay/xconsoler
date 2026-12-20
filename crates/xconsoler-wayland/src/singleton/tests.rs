@@ -1,3 +1,7 @@
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::time::Duration;
+
 use super::*;
 
 fn tempdir(tag: &str) -> PathBuf {

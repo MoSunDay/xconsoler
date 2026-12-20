@@ -1,0 +1,17 @@
+[package]
+name = "xconsoler-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform self-drawn pure-CUI native window host (macOS Cocoa + Linux X11/Wayland fallback) sharing 100% of xconsoler-cui rendering and interaction"
+
+[dependencies]
+xconsoler-core = { path = "../xconsoler-core" }
+xconsoler-cui = { path = "../xconsoler-cui" }
+softbuffer = { version = "0.4", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }

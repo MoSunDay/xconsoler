@@ -4,6 +4,8 @@
 //! surface management, full xkb/IME/pointer input pipeline, and zero-polling
 //! `calloop` runner.
 
+#![cfg(target_os = "linux")]
+
 pub mod activation;
 pub mod async_exec;
 pub mod backdrop;

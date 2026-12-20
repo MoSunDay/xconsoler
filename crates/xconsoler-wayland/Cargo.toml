@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Standalone pure-Rust Wayland Layer-Shell/XDG surface host, backdrop dismiss, single-instance IPC, and event loop for xconsoler"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 xconsoler-core = { path = "../xconsoler-core", default-features = false }
 xconsoler-cui = { path = "../xconsoler-cui" }
 wayland-client = { version = "0.31", default-features = false }
