@@ -7,6 +7,10 @@ edition = "2021"
 name = "xconsoler_core"
 path = "src/lib.rs"
 
+[features]
+default = ["arboard-fallback"]
+arboard-fallback = ["dep:arboard"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,10 +23,10 @@ anyhow = "1"
 # Text-only, no system clipboard C libs:
 # Linux enables pure-Rust Wayland data-control + X11 x11rb; macOS uses native pasteboard.
 [target.'cfg(target_os = "linux")'.dependencies]
-arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-arboard = { version = "3", default-features = false }
+arboard = { version = "3", optional = true, default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

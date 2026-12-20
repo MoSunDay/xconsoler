@@ -20,6 +20,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+#[cfg(feature = "arboard-fallback")]
 use std::time::Duration;
 
 /// Marker template handled by this module instead of the shell.
@@ -29,6 +30,7 @@ pub const TEMPLATE: &str = "@native clipboard";
 pub const SERVE_FLAG: &str = "--internal-clipboard-serve";
 
 /// How long the detached X11 holder keeps serving the selection.
+#[cfg(feature = "arboard-fallback")]
 const SERVE_SECS: u64 = 3600;
 
 /// Selected clipboard transport backend.
@@ -147,16 +149,29 @@ fn read_wayland() -> Result<String, String> {
     get_text_arboard()
 }
 
+#[cfg(feature = "arboard-fallback")]
 fn set_text_arboard(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text.to_string()).map_err(|e| e.to_string())
 }
 
+#[cfg(not(feature = "arboard-fallback"))]
+fn set_text_arboard(_text: &str) -> Result<(), String> {
+    Err("wl-copy not found and arboard fallback disabled".to_string())
+}
+
+#[cfg(feature = "arboard-fallback")]
 fn get_text_arboard() -> Result<String, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.get_text().map_err(|e| e.to_string())
 }
 
+#[cfg(not(feature = "arboard-fallback"))]
+fn get_text_arboard() -> Result<String, String> {
+    Err("wl-paste not found and arboard fallback disabled".to_string())
+}
+
+#[cfg(feature = "arboard-fallback")]
 fn hold(text: &str) -> Result<(), String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set_text(text.to_string()).map_err(|e| e.to_string())?;
@@ -164,6 +179,11 @@ fn hold(text: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_secs(1));
     }
     Ok(())
+}
+
+#[cfg(not(feature = "arboard-fallback"))]
+fn hold(_text: &str) -> Result<(), String> {
+    Err("X11 clipboard holder disabled in pure-Wayland build".to_string())
 }
 
 /// Format user-facing error message without ever including clipboard payload.
