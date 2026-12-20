@@ -4,6 +4,7 @@ members = [
     ".",
     "crates/xconsoler-core",
     "crates/xconsoler-cui",
+    "crates/xconsoler-wayland",
 ]
 
 [package]
