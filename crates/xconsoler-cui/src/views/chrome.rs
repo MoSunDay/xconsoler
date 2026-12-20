@@ -3,7 +3,7 @@
 
 use crate::font::{self, CuiFontStack};
 use crate::scene::{CuiScene, DrawOp, FontRole, HitTarget, HitZone, Rect};
-use crate::theme::{CuiTheme, Rgba};
+use crate::theme::{with_alpha, CuiTheme, Rgba};
 
 /// Outer CUI card background, subtle top glass sheen, and crisp 1px border.
 pub(crate) fn paint_card_chrome(scene: &mut CuiScene, w: u32, h: u32, theme: &CuiTheme) {
@@ -81,26 +81,42 @@ pub(crate) fn push_text(
     });
 }
 
-/// Minimal `/settings` shell until `02-4` plugs in the full table & form view.
-pub(crate) fn paint_settings_shell(
+/// Shared slim CUI vertical scrollbar painted along the right edge of `body`.
+pub(crate) fn paint_scrollbar(
     scene: &mut CuiScene,
-    header: Rect,
-    fonts: &CuiFontStack,
+    body: Rect,
+    total: usize,
+    visible: usize,
+    start: usize,
+    track_w: u32,
     theme: &CuiTheme,
 ) {
-    let sz = theme.typo.title_size_px;
-    let (ty, _) = center_text_y(fonts, header, sz, FontRole::Mono);
-    push_text(
+    let p = theme.palette;
+    let track = Rect {
+        x: body.x + body.w as i32 - track_w as i32,
+        y: body.y + 2,
+        w: track_w,
+        h: body.h.saturating_sub(4),
+    };
+    if track.h < 8 {
+        return;
+    }
+    let bar_x = track.x + (track_w as i32 - 3) / 2;
+    push_fill_rr(&mut scene.ops, Rect { x: bar_x, y: track.y, w: 3, h: track.h }, 1.5, p.divider);
+    let thumb_h = (((visible as f32 / total as f32) * track.h as f32).round() as u32)
+        .max(16)
+        .min(track.h);
+    let max_off = total.saturating_sub(visible).max(1);
+    let travel = track.h.saturating_sub(thumb_h);
+    let thumb_y = track.y + ((start as f32 / max_off as f32) * travel as f32).round() as i32;
+    push_fill_rr(
         &mut scene.ops,
-        header.x + 8,
-        ty,
-        "/settings",
-        sz,
-        theme.palette.accent,
-        FontRole::Mono,
+        Rect { x: bar_x, y: thumb_y, w: 3, h: thumb_h },
+        1.5,
+        with_alpha(p.accent, 170),
     );
     scene.hits.push(HitZone {
-        rect: header,
-        target: HitTarget::SettingsBack,
+        rect: track,
+        target: HitTarget::ScrollTrack,
     });
 }

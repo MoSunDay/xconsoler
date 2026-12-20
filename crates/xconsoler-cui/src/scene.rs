@@ -116,6 +116,8 @@ pub enum HitTarget {
     },
     SettingsNewAlias,
     SettingsBack,
+    SettingsFormSubmit,
+    SettingsFormCancel,
     ModeBadge,
     ClearButton,
     SettingsButton,

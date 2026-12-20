@@ -6,9 +6,9 @@ use xconsoler_core::state::App;
 
 use crate::font::{self, CuiFontStack};
 use crate::layout::{scroll_window, BarMetrics};
-use crate::scene::{CuiScene, DrawOp, FontRole, HitTarget, HitZone, Rect};
+use crate::scene::{CuiScene, DrawOp, FontRole, HitZone, Rect};
 use crate::theme::{with_alpha, CuiTheme, Rgba};
-use crate::views::chrome::{center_text_y, push_fill_rr, push_text};
+use crate::views::chrome::{center_text_y, paint_scrollbar, push_fill_rr, push_text};
 use crate::views::list_model::{collect_rows, matched_char_mask, RowView};
 use crate::views::CuiViewState;
 
@@ -142,7 +142,7 @@ fn paint_rows(
         });
     }
     if has_scroll {
-        paint_scrollbar(scene, body, rows.len(), visible, start, theme);
+        paint_scrollbar(scene, body, rows.len(), visible, start, SCROLLBAR_W, theme);
     }
 }
 
@@ -283,47 +283,4 @@ fn paint_highlighted_text(
         pen_x += cw as i32;
         i = j;
     }
-}
-
-fn paint_scrollbar(
-    scene: &mut CuiScene,
-    body: Rect,
-    total: usize,
-    visible: usize,
-    start: usize,
-    theme: &CuiTheme,
-) {
-    let p = theme.palette;
-    let track = Rect {
-        x: body.x + body.w as i32 - SCROLLBAR_W as i32,
-        y: body.y + 2,
-        w: SCROLLBAR_W,
-        h: body.h.saturating_sub(4),
-    };
-    if track.h < 8 {
-        return;
-    }
-    let bar_x = track.x + (SCROLLBAR_W as i32 - 3) / 2;
-    push_fill_rr(
-        &mut scene.ops,
-        Rect { x: bar_x, y: track.y, w: 3, h: track.h },
-        1.5,
-        p.divider,
-    );
-    let thumb_h = (((visible as f32 / total as f32) * track.h as f32).round() as u32)
-        .max(16)
-        .min(track.h);
-    let max_off = total.saturating_sub(visible).max(1);
-    let travel = track.h.saturating_sub(thumb_h);
-    let thumb_y = track.y + ((start as f32 / max_off as f32) * travel as f32).round() as i32;
-    push_fill_rr(
-        &mut scene.ops,
-        Rect { x: bar_x, y: thumb_y, w: 3, h: thumb_h },
-        1.5,
-        with_alpha(p.accent, 170),
-    );
-    scene.hits.push(HitZone {
-        rect: track,
-        target: HitTarget::ScrollTrack,
-    });
 }

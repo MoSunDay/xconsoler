@@ -410,6 +410,13 @@ pub fn reclamp(st: &mut Settings, store: &Store) {
     clamp_cursor(st, &view(store));
 }
 
+#[path = "settings/pointer.rs"]
+mod pointer;
+pub use pointer::{
+    delete_at_row, insert_form_text, open_add_shortcut_row, open_edit_row, open_new_alias,
+    select_row, set_form_caret, toggle_expand_row,
+};
+
 #[cfg(test)]
 #[path = "settings/list_tests.rs"]
 mod list_tests;

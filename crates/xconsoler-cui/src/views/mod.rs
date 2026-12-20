@@ -5,6 +5,9 @@ mod chrome;
 pub mod list;
 mod list_model;
 pub mod prompt;
+pub mod settings;
+mod settings_form;
+mod settings_rows;
 pub mod status;
 
 use xconsoler_core::ime::ImeState;
@@ -79,7 +82,7 @@ pub fn build_scene(
             );
             let mut scene = empty_scene(m.logical_w, m.logical_h);
             chrome::paint_card_chrome(&mut scene, m.logical_w, m.logical_h, theme);
-            chrome::paint_settings_shell(&mut scene, m.header_rect, fonts, theme);
+            settings::paint_settings(&mut scene, st, &app.aliases, view_state, &m, fonts, theme);
             scene
         }
     }

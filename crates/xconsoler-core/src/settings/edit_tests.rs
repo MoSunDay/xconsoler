@@ -234,3 +234,45 @@ fn edit_trigger_wizard_submits_the_new_word() {
         }
     );
 }
+
+#[test]
+fn pointer_helpers_select_expand_edit_delete_and_insert_ime_text() {
+    let store = Store::default();
+    let st = new_for(Platform::Linux);
+
+    let st = toggle_expand_row(&st, &store, 0);
+    assert_eq!(st.expanded, Some(0));
+    assert_eq!(st.cursor, 0);
+
+    // Selecting a child shortcut row and opening edit prefills its wizard.
+    let child_rows = rows(&view(&store), st.expanded);
+    let sc_row = child_rows
+        .iter()
+        .position(|r| matches!(r, Row::Shortcut { .. }))
+        .expect("shortcut child row");
+    let st_sel = select_row(&st, &store, sc_row);
+    assert_eq!(st_sel.cursor, sc_row);
+
+    let st_edit = open_edit_row(&st_sel, &store, sc_row);
+    assert!(matches!(
+        st_edit.form.as_ref().map(|f| &f.purpose),
+        Some(crate::settings_form::Purpose::EditShortcut { .. })
+    ));
+
+    // IME / paste insertion + caret click work on active form and clear errors.
+    let mut with_err = open_new_alias(&st);
+    with_err.form.as_mut().unwrap().error = Some("invalid".into());
+    let with_ime = insert_form_text(&with_err, "微信");
+    let f = with_ime.form.as_ref().unwrap();
+    assert_eq!(f.input, "微信");
+    assert_eq!(f.caret, 2);
+    assert_eq!(f.error, None);
+    let moved = set_form_caret(&with_ime, 1);
+    assert_eq!(moved.form.as_ref().unwrap().caret, 1);
+
+    // Inline row delete matches `d` semantics and triggers Effect::Save.
+    let (after_del, new_store, eff) = delete_at_row(&st, &store, sc_row);
+    assert_eq!(eff, Effect::Save);
+    assert_eq!(after_del.expanded, None);
+    assert!(new_store.aliases[0].shortcuts.len() < store.aliases[0].shortcuts.len());
+}
