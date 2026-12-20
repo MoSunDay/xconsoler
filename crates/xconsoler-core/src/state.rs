@@ -4,8 +4,10 @@
 //! (`crate::action` maps keys, `crate::app` mutates, `crate::render` draws).
 
 use crate::alias::AliasDef;
+use crate::hooks::{AppCandidateMeta, PlatformHooks};
 use crate::keyspec::{self, KeySpec};
 use crate::matcher::{self, Candidate};
+use crate::matcher_app;
 use crate::storage::Store;
 
 /// Max history rows on the empty bar (most recent successful runs first).
@@ -79,6 +81,10 @@ pub struct App {
     /// Command palette: `Some(selected row)` while it is open. Only ever set
     /// while the bar is shown; `None` means closed.
     pub palette: Option<usize>,
+    /// In-memory cache of installed desktop applications for live candidate
+    /// preview (loaded at startup or refreshed on demand; never read from disk
+    /// per keystroke).
+    pub apps: Vec<AppCandidateMeta>,
 }
 
 /// Build an app from a loaded store: **shown**, empty input, the stored
@@ -105,7 +111,24 @@ pub fn new(mut store: Store, summon: bool) -> App {
         summon,
         mode: Mode::Normal,
         palette: None,
+        apps: Vec::new(),
     }
+}
+
+/// Replace the in-memory desktop application cache used for live search.
+pub fn set_apps(app: &mut App, apps: Vec<AppCandidateMeta>) {
+    app.apps = apps;
+}
+
+/// Populate or refresh `app.apps` via `hooks.list_apps`.
+pub fn refresh_apps(app: &mut App, hooks: &PlatformHooks) {
+    app.apps = (hooks.list_apps)();
+}
+
+/// Inline ghost-completion suffix for the current input and selected candidate.
+pub fn ghost_completion(app: &App) -> Option<String> {
+    let cands = candidates(app);
+    matcher_app::ghost_completion(app, &cands)
 }
 
 /// Ranked candidates for the current input. An empty input lists up to
@@ -126,8 +149,8 @@ pub fn candidates(app: &App) -> Vec<Candidate> {
         CANDIDATE_LIMIT
     };
     // The raw input, not `query`: `<alias> <partial>` needs its space to tell
-    // the alias-scoped shortcut rows apart from a plain fuzzy query.
-    matcher::ranked_candidates(&app.store, &app.aliases, &app.input, limit)
+    // the alias-scoped shortcut/app rows apart from a plain fuzzy query.
+    matcher::ranked_candidates_with_apps(&app.store, &app.aliases, &app.apps, &app.input, limit)
 }
 
 /// The candidate the cursor points at. An out-of-range cursor falls back to

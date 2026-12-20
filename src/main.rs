@@ -20,6 +20,7 @@ use xconsoler::app;
 use xconsoler::escguard::{self, EscGuard};
 use xconsoler::fit;
 use xconsoler::fit_tmux;
+use xconsoler::hooks;
 use xconsoler::input::KeyPress;
 use xconsoler::keyspec::{self, KeySpec};
 use xconsoler::platform;
@@ -148,8 +149,10 @@ fn run(
     command_override: Option<KeySpec>,
 ) -> Result<()> {
     let pf = platform::current();
+    let hooks = hooks::standalone_hooks(pf);
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut app: App = state::new(storage::load(path), summon);
+    state::refresh_apps(&mut app, &hooks);
     if let Some(k) = wake_override {
         app.wake = k;
     }
@@ -222,7 +225,7 @@ fn run(
                         } else {
                             // Key release/repeat is filtered inside `on_key`.
                             let act = action::on_key(&app, key);
-                            app::apply(&mut app, act, pf, path);
+                            app::apply_with_hooks(&mut app, act, pf, path, &hooks, None);
                         }
                     }
                 }

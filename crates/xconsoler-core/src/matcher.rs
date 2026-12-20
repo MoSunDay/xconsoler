@@ -8,6 +8,9 @@ use std::collections::HashSet;
 use crate::alias::{self, AliasDef};
 use crate::exec;
 use crate::fuzzy;
+use crate::hooks::AppCandidateMeta;
+use crate::launch;
+use crate::matcher_app;
 use crate::storage::Store;
 
 /// A selectable completion candidate.
@@ -22,6 +25,14 @@ pub enum Candidate {
     Shortcut {
         alias: String,
         key: String,
+    },
+    /// Live installed desktop application match (for `app <query>` or bare
+    /// application search queries).
+    App {
+        id: String,
+        name: String,
+        detail: String,
+        source: String,
     },
 }
 
@@ -52,27 +63,76 @@ pub fn ranked_candidates(
     input: &str,
     limit: usize,
 ) -> Vec<Candidate> {
+    ranked_candidates_with_apps(store, aliases, &[], input, limit)
+}
+
+/// Unified ranking across history, registered shortcuts, and cached installed
+/// desktop applications (`apps`, kept in memory so keystrokes never touch disk):
+///
+/// * Empty input: recent history only.
+/// * `<app-alias> <query>`: matching history first, then alias shortcuts, then
+///   live desktop app matches (or top visible apps when `<query>` is blank).
+/// * `<other-alias> <query>`: matching history first, then that alias's
+///   shortcuts (desktop apps stay out of the way).
+/// * Bare query: matching history first, then fuzzy shortcuts, then live
+///   desktop app matches (deduplicated against history and capped at `limit`).
+pub fn ranked_candidates_with_apps(
+    store: &Store,
+    aliases: &[AliasDef],
+    apps: &[AppCandidateMeta],
+    input: &str,
+    limit: usize,
+) -> Vec<Candidate> {
     let query = input.trim();
     if query.is_empty() {
-        return dedup_by_value(store, aliases, recent_history(store, limit));
+        return dedup_by_value(store, aliases, apps, recent_history(store, limit));
     }
 
-    // `<alias> <partial>` narrows the shortcut rows to that alias's concrete
-    // keys; anything else (including a bare alias) fuzzy-ranks every shortcut.
-    // The raw `input` keeps the trailing space that marks the narrow case.
+    let app_scoped = matcher_app::split_app_alias_query(aliases, input);
     let scoped = shortcut_candidates(aliases, input, limit);
-    let shortcuts = if scoped.is_empty() {
-        fuzzy_shortcuts(aliases, query)
+    let has_scoped = !scoped.is_empty();
+    let shortcuts = if !has_scoped {
+        if app_scoped.is_some() {
+            Vec::new()
+        } else {
+            fuzzy_shortcuts(aliases, query)
+        }
     } else {
         scoped
+    };
+
+    let app_hits = if let Some((_, rest)) = app_scoped.as_ref() {
+        matcher_app::rank_apps_scored(apps, rest, limit, true)
+    } else if matcher_app::is_scoped_non_app_alias(aliases, input) {
+        Vec::new()
+    } else {
+        matcher_app::rank_apps_scored(apps, query, limit, false)
+    };
+
+    let (strong_apps, other_apps): (Vec<_>, Vec<_>) =
+        app_hits.into_iter().partition(|(score, _)| *score >= 4);
+    let q_low = query.to_lowercase();
+    let (direct_shortcuts, weak_shortcuts): (Vec<_>, Vec<_>) = if has_scoped {
+        (shortcuts, Vec::new())
+    } else {
+        shortcuts.into_iter().partition(|c| match c {
+            Candidate::Shortcut { alias, key } => {
+                alias.to_lowercase().starts_with(&q_low) || key.to_lowercase().starts_with(&q_low)
+            }
+            _ => false,
+        })
     };
 
     dedup_by_value(
         store,
         aliases,
+        apps,
         history_hits(store, aliases, query)
             .into_iter()
-            .chain(shortcuts)
+            .chain(direct_shortcuts)
+            .chain(strong_apps.into_iter().map(|(_, c)| c))
+            .chain(weak_shortcuts)
+            .chain(other_apps.into_iter().map(|(_, c)| c))
             .collect(),
     )
     .into_iter()
@@ -99,19 +159,82 @@ fn value_of(store: &Store, aliases: &[AliasDef], cand: &Candidate) -> Option<Str
         Candidate::Shortcut { alias, key } => alias::resolve(aliases, alias)
             .and_then(|def| def.shortcuts.get(key))
             .map(|v| v.trim().to_string()),
+        Candidate::App { source, .. } => Some(source.clone()),
     }
+}
+
+/// True when `def` is an `@native app` alias on either platform.
+fn is_app_alias(def: &AliasDef) -> bool {
+    def.linux.as_deref().is_some_and(launch::is_native)
+        || def.macos.as_deref().is_some_and(launch::is_native)
 }
 
 /// Keep the first row per resolved value and drop the rest - history rows
 /// come first, so a value history already shows never repeats as a shortcut
-/// row. Unevaluable rows ([`value_of`] returned `None`) always stay.
-fn dedup_by_value(store: &Store, aliases: &[AliasDef], cands: Vec<Candidate>) -> Vec<Candidate> {
+/// or live desktop-app row. Unevaluable rows ([`value_of`] returned `None`)
+/// always stay.
+fn dedup_by_value(
+    store: &Store,
+    aliases: &[AliasDef],
+    apps: &[AppCandidateMeta],
+    cands: Vec<Candidate>,
+) -> Vec<Candidate> {
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_apps: HashSet<String> = HashSet::new();
     cands
         .into_iter()
-        .filter(|c| match value_of(store, aliases, c) {
-            Some(v) => seen.insert(v),
-            None => true,
+        .filter(|c| match c {
+            Candidate::History { idx } => {
+                if let Some(entry) = store.history.get(*idx) {
+                    if let Some(def) = alias::resolve(aliases, &entry.alias) {
+                        if is_app_alias(def) {
+                            let target = exec::resolve_shortcuts(def, &entry.input())
+                                .trim()
+                                .to_lowercase();
+                            if !target.is_empty() {
+                                seen_apps.insert(target.clone());
+                                for meta in apps {
+                                    if meta.name.to_lowercase() == target
+                                        || meta.id.to_lowercase() == target
+                                        || meta
+                                            .exec_hint
+                                            .as_deref()
+                                            .is_some_and(|e| e.to_lowercase() == target)
+                                    {
+                                        seen_apps.insert(meta.name.to_lowercase());
+                                        seen_apps.insert(meta.id.to_lowercase());
+                                        seen_apps.insert(meta.source.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match value_of(store, aliases, c) {
+                    Some(v) => seen.insert(v),
+                    None => true,
+                }
+            }
+            Candidate::Shortcut { .. } => match value_of(store, aliases, c) {
+                Some(v) => seen.insert(v),
+                None => true,
+            },
+            Candidate::App {
+                id, name, source, ..
+            } => {
+                let id_l = id.to_lowercase();
+                let name_l = name.to_lowercase();
+                if seen_apps.contains(&id_l)
+                    || seen_apps.contains(&name_l)
+                    || seen_apps.contains(source)
+                {
+                    return false;
+                }
+                seen_apps.insert(id_l);
+                seen_apps.insert(name_l);
+                seen_apps.insert(source.clone());
+                seen.insert(source.clone())
+            }
         })
         .collect()
 }

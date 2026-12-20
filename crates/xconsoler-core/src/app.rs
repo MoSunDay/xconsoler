@@ -6,11 +6,11 @@
 use std::path::Path;
 
 use crate::action::Action;
-use crate::alias;
 use crate::commands;
+use crate::hooks::{self, PlatformHooks};
 use crate::ime::{self, ImeState};
 use crate::input::{ImeEvent, KeyPress};
-use crate::matcher::Candidate;
+use crate::matcher_app;
 use crate::platform::Platform;
 use crate::settings;
 use crate::state::{self, App, Mode, Visibility};
@@ -20,8 +20,22 @@ pub use crate::app_colon::submit_colon;
 /// Row jump distance for [`Action::PageUp`] / [`Action::PageDown`].
 const PAGE_STEP: i32 = 5;
 
-/// Apply an action in place. `path` is the store.json location used for saves.
+/// Apply an action in place using standalone platform hooks.
 pub fn apply(app: &mut App, action: Action, platform: Platform, path: &Path) {
+    let default_hooks = hooks::standalone_hooks(platform);
+    apply_with_hooks(app, action, platform, path, &default_hooks, None);
+}
+
+/// Apply an action in place using caller-supplied [`PlatformHooks`] and an
+/// optional activation token (for Wayland `xdg-activation-v1`).
+pub fn apply_with_hooks(
+    app: &mut App,
+    action: Action,
+    platform: Platform,
+    path: &Path,
+    hooks: &PlatformHooks,
+    activation_token: Option<&str>,
+) {
     match action {
         Action::Nop => {}
         Action::Quit => app.quit = true,
@@ -48,7 +62,7 @@ pub fn apply(app: &mut App, action: Action, platform: Platform, path: &Path) {
         }
         Action::ClosePalette => app.palette = None,
         Action::PaletteAccept => palette_accept(app, platform, path),
-        Action::Execute => crate::run::execute(app, platform, path),
+        Action::Execute => crate::run::execute_with_hooks(app, platform, path, hooks, activation_token),
         Action::SubmitColon => submit_colon(app, path),
         Action::InsertChar(c) => edit(app, crate::textedit::insert(&app.input, app.caret, c)),
         Action::PasteText(text) => {
@@ -65,7 +79,7 @@ pub fn apply(app: &mut App, action: Action, platform: Platform, path: &Path) {
         Action::MoveDown => move_selection(app, 1),
         Action::PageUp => move_selection(app, -PAGE_STEP),
         Action::PageDown => move_selection(app, PAGE_STEP),
-        Action::QuickSelect(n) => quick_select(app, n, platform, path),
+        Action::QuickSelect(n) => quick_select(app, n, platform, path, hooks, activation_token),
         Action::TabComplete => tab_complete(app),
     }
 }
@@ -229,31 +243,24 @@ fn tab_complete(app: &mut App) {
         }
         return;
     }
-    let completed = match state::selected(app) {
-        Some(Candidate::Shortcut { alias, key }) => format!("{alias} {key}"),
-        Some(Candidate::History { idx }) => match app.store.history.get(idx) {
-            Some(entry) => {
-                let label = match alias::resolve(&app.aliases, &entry.alias) {
-                    Some(def) => alias::entry_label(def).to_string(),
-                    None => entry.alias.clone(),
-                };
-                let input = entry.input();
-                if input.is_empty() {
-                    label
-                } else {
-                    format!("{label} {input}")
-                }
-            }
-            None => return,
-        },
-        None => return,
+    let Some(cand) = state::selected(app) else {
+        return;
     };
-    set_input(app, completed);
+    if let Some(completed) = matcher_app::completion_text(app, &cand) {
+        set_input(app, completed);
+    }
 }
 
 /// Jump directly to 1-based row `n` in the active list (palette or candidates)
 /// and accept/execute it; out-of-range indices are a safe no-op.
-fn quick_select(app: &mut App, n: u8, platform: Platform, path: &Path) {
+fn quick_select(
+    app: &mut App,
+    n: u8,
+    platform: Platform,
+    path: &Path,
+    hooks: &PlatformHooks,
+    activation_token: Option<&str>,
+) {
     if n == 0 {
         return;
     }
@@ -267,7 +274,7 @@ fn quick_select(app: &mut App, n: u8, platform: Platform, path: &Path) {
     }
     if idx < state::candidates(app).len() {
         app.cursor = idx;
-        crate::run::execute(app, platform, path);
+        crate::run::execute_with_hooks(app, platform, path, hooks, activation_token);
     }
 }
 

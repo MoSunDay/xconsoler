@@ -8,13 +8,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::alias::{self, AliasDef};
 use crate::exec::{self, ExecOutcome};
 use crate::history;
+use crate::hooks::{self, AppCandidateMeta, PlatformHooks};
 use crate::matcher::Candidate;
 use crate::platform::Platform;
 use crate::state::{self, App};
 use crate::storage;
 
-/// Enter on normal input: resolve an alias, run it, record history.
+/// Enter on normal input: resolve an alias or desktop app, run it, record history.
 pub fn execute(app: &mut App, platform: Platform, path: &Path) {
+    let default_hooks = hooks::standalone_hooks(platform);
+    execute_with_hooks(app, platform, path, &default_hooks, None);
+}
+
+/// Enter on normal input using caller-supplied [`PlatformHooks`] and an
+/// optional Wayland `xdg-activation-v1` token.
+pub fn execute_with_hooks(
+    app: &mut App,
+    platform: Platform,
+    path: &Path,
+    hooks: &PlatformHooks,
+    activation_token: Option<&str>,
+) {
     let trimmed = app.input.trim().to_string();
     if trimmed.starts_with('/') {
         return crate::app::submit_slash(app, &trimmed, platform);
@@ -23,16 +37,31 @@ pub fn execute(app: &mut App, platform: Platform, path: &Path) {
     let head = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("").trim().to_string();
 
+    // Direct Candidate::App execution: covers both `<app-alias> <query>`
+    // (when `rest` is not a registered shortcut key) and bare application queries.
+    let head_def = alias::resolve(&app.aliases, head).cloned();
+    let app_candidate = match &head_def {
+        Some(def) if exec::uses_native_app(def, platform) && !def.shortcuts.contains_key(&rest) => {
+            selected_app_meta(app).map(|meta| (def.name.clone(), meta))
+        }
+        None => selected_app_meta(app).map(|meta| (default_app_alias_name(app), meta)),
+        Some(_) => None,
+    };
+    if let Some((alias_name, meta)) = app_candidate {
+        let outcome = (hooks.launch_app)(&meta, activation_token);
+        finish_outcome(app, &alias_name, &meta.name, outcome, path);
+        return;
+    }
+
     // 1. "<alias> <shortcut>": a resolving head wins; `rest` is the input,
     //    except when the cursor sits on one of that alias's shortcut rows.
     // 2. Otherwise the selected candidate decides (shortcut => its key, mapped
     //    at run time; history => recorded alias + input). Errors surface as a
     //    status line.
-    // The def is cloned so the borrow of `app` ends before we mutate the store.
-    let target: Result<(AliasDef, String), String> = match alias::resolve(&app.aliases, head) {
-        Some(def) => match shortcut_override(app, def, &rest) {
-            Some(key) => Ok((def.clone(), key)),
-            None => Ok((def.clone(), rest)),
+    let target: Result<(AliasDef, String), String> = match head_def {
+        Some(def) => match shortcut_override(app, &def, &rest) {
+            Some(key) => Ok((def, key)),
+            None => Ok((def, rest)),
         },
         None => selected_target(app),
     };
@@ -49,25 +78,41 @@ pub fn execute(app: &mut App, platform: Platform, path: &Path) {
     let run_input = exec::resolve_shortcuts(&def, &input);
     // A native clipboard alias carries base64: only the text actually
     // published is decoded, while history keeps the input as typed.
-    let payload = clipboard_payload(exec::uses_native_clipboard(&def, platform), &run_input);
+    let native_clip = exec::uses_native_clipboard(&def, platform);
+    let payload = clipboard_payload(native_clip, &run_input);
 
-    match exec::run_alias(&def, &payload, platform) {
+    let outcome = if native_clip {
+        if payload.trim().is_empty() {
+            ExecOutcome::Failure("input required".to_string())
+        } else {
+            match (hooks.copy_clipboard)(&payload) {
+                Ok(()) => ExecOutcome::Success("copied".to_string()),
+                Err(e) => ExecOutcome::Failure(e),
+            }
+        }
+    } else if exec::uses_native_app(&def, platform) && payload.trim().contains("://") {
+        (hooks.open_url)(payload.trim())
+    } else {
+        exec::run_alias(&def, &payload, platform)
+    };
+    finish_outcome(app, &def.name, &input, outcome, path);
+}
+
+fn finish_outcome(app: &mut App, alias_name: &str, input: &str, outcome: ExecOutcome, path: &Path) {
+    match outcome {
         ExecOutcome::Success(_) => {
-            history::record(&mut app.store, &def.name, &input, now_secs());
-            // The status echoes the raw text, not the expanded value:
-            // history records the raw key too, so neither restates it.
+            history::record(&mut app.store, alias_name, input, now_secs());
             let shown = if input.trim().is_empty() {
-                def.name.clone()
+                alias_name.to_string()
             } else {
-                input.clone()
+                input.to_string()
             };
             crate::app::set_input(app, String::new());
-            // The run succeeded either way; only persistence can still fail.
             app.status = Some(match storage::save(path, &app.store) {
-                Ok(()) => (true, format!("{} ok: {}", def.name, shown)),
+                Ok(()) => (true, format!("{alias_name} ok: {shown}")),
                 Err(e) => (
                     false,
-                    format!("{} ran, but saving history failed: {e}", def.name),
+                    format!("{alias_name} ran, but saving history failed: {e}"),
                 ),
             });
             // Desktop-launcher semantics: a completed run dismisses the bar
@@ -75,17 +120,36 @@ pub fn execute(app: &mut App, platform: Platform, path: &Path) {
             app.quit = true;
         }
         ExecOutcome::Started(msg) => {
-            // Still running when the grace ran out: nothing proved success,
-            // so nothing is recorded. The command was handed off, though, so
-            // the bar closes just like a successful run.
             app.status = Some((true, format!("{msg} (still running; not recorded)")));
             app.quit = true;
         }
         ExecOutcome::Failure(msg) => {
-            // Keep the input so it can be fixed and retried.
             app.status = Some((false, msg));
         }
     }
+}
+
+/// Resolve the highlighted `Candidate::App` back to its cached [`AppCandidateMeta`].
+fn selected_app_meta(app: &App) -> Option<AppCandidateMeta> {
+    let Candidate::App { id, source, .. } = state::selected(app)? else {
+        return None;
+    };
+    app.apps
+        .iter()
+        .find(|m| m.id == id && m.source == source)
+        .or_else(|| app.apps.iter().find(|m| m.id == id))
+        .cloned()
+}
+
+fn default_app_alias_name(app: &App) -> String {
+    app.aliases
+        .iter()
+        .find(|d| {
+            d.linux.as_deref().is_some_and(crate::launch::is_native)
+                || d.macos.as_deref().is_some_and(crate::launch::is_native)
+        })
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "app".to_string())
 }
 
 /// Head resolved but `rest` is not an exact key: the highlighted shortcut row
@@ -125,6 +189,10 @@ fn selected_target(app: &App) -> Result<(AliasDef, String), String> {
                     None => Err(format!("alias not found: {}", entry.alias)),
                 }
             }
+            None => Err("no match".to_string()),
+        },
+        Some(Candidate::App { name, .. }) => match alias::resolve(&app.aliases, "app") {
+            Some(def) => Ok((def.clone(), name)),
             None => Err("no match".to_string()),
         },
         None => Err("no match".to_string()),
@@ -468,5 +536,52 @@ mod tests {
             assert!(!native_clipboard, "app is not the clipboard backend");
             assert_eq!(clipboard_payload(native_clipboard, "aGVsbG8="), "aGVsbG8=");
         }
+    }
+
+    #[test]
+    fn execute_with_hooks_launches_app_candidate_with_token_and_records_history() {
+        use std::sync::{Arc, Mutex};
+
+        let (mut app, _dir, path) = setup();
+        shown(&mut app);
+        let launched = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let launched_ref = launched.clone();
+        let hooks = PlatformHooks {
+            list_apps: Arc::new(|| {
+                vec![hooks::build_app_meta(
+                    "wechat".to_string(),
+                    "微信".to_string(),
+                    Some("即时通讯".to_string()),
+                    Some("wechat".to_string()),
+                    None,
+                    "/usr/share/applications/wechat.desktop".to_string(),
+                    vec![],
+                    false,
+                )]
+            }),
+            launch_app: Arc::new(move |meta, tok| {
+                launched_ref
+                    .lock()
+                    .unwrap()
+                    .push((meta.id.clone(), tok.map(str::to_string)));
+                ExecOutcome::Success(meta.name.clone())
+            }),
+            open_url: Arc::new(|u| ExecOutcome::Success(u.to_string())),
+            copy_clipboard: Arc::new(|_| Ok(())),
+        };
+        state::refresh_apps(&mut app, &hooks);
+
+        // Bare pinyin query `wx` matches 微信 and launches via injected hook.
+        app.input = "wx".to_string();
+        execute_with_hooks(&mut app, Platform::Linux, &path, &hooks, Some("tok-123"));
+        assert!(app.quit);
+        assert_eq!(app.status, Some((true, "app ok: 微信".to_string())));
+        assert_eq!(app.store.history.len(), 1);
+        assert_eq!(app.store.history[0].alias, "app");
+        assert_eq!(app.store.history[0].input(), "微信");
+        assert_eq!(
+            launched.lock().unwrap().as_slice(),
+            &[("wechat".to_string(), Some("tok-123".to_string()))]
+        );
     }
 }

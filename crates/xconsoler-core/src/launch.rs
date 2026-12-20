@@ -178,15 +178,38 @@ pub fn launch(input: &str, platform: Platform) -> Outcome {
     }
 }
 
+/// Spawn an already-resolved target directly (used by [`crate::hooks`] so
+/// selected `Candidate::App` entries launch without re-scanning disk).
+/// When `activation_token` is supplied (e.g. Wayland `xdg-activation-v1`),
+/// it is exported as `XDG_ACTIVATION_TOKEN` to the child process.
+pub fn spawn_resolved(
+    target: &Resolved,
+    platform: Platform,
+    activation_token: Option<&str>,
+) -> Outcome {
+    spawn_with_token(target, platform, activation_token)
+}
+
 /// Spawn the resolved target and give it [`GRACE_MS`] to prove itself.
 ///
 /// The child is detached: null stdio, its own process group, and never
 /// `wait`ed for past the grace. The bar exits on a successful run and the
 /// app must survive that, and its output must never scribble over the TUI.
 fn spawn(target: &Resolved, platform: Platform) -> Outcome {
+    spawn_with_token(target, platform, None)
+}
+
+fn spawn_with_token(
+    target: &Resolved,
+    platform: Platform,
+    activation_token: Option<&str>,
+) -> Outcome {
     let Some(mut command) = command_for(target, platform) else {
         return Outcome::Failed(nothing_to_launch(&target.label));
     };
+    if let Some(tok) = activation_token.filter(|t| !t.trim().is_empty()) {
+        command.env("XDG_ACTIVATION_TOKEN", tok);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

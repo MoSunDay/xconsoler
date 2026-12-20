@@ -143,6 +143,12 @@ pub fn uses_native_clipboard(def: &AliasDef, platform: Platform) -> bool {
     chosen_template(def, platform).is_some_and(clipboard::is_native)
 }
 
+/// True when `def` dispatches to the native application launcher on `platform`
+/// (its chosen template is `@native app`).
+pub fn uses_native_app(def: &AliasDef, platform: Platform) -> bool {
+    chosen_template(def, platform).is_some_and(launch::is_native)
+}
+
 /// Run `def` for `input` on `platform`.
 ///
 /// Template handling:

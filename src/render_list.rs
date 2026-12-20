@@ -52,6 +52,7 @@ pub(crate) fn draw_candidates(f: &mut Frame, app: &App, width: u16, y: u16) -> u
             let segs = match cand {
                 Candidate::History { idx } => history_segments(app, *idx),
                 Candidate::Shortcut { alias, key } => shortcut_row_segments(alias, key),
+                Candidate::App { name, detail, .. } => app_row_segments(name, detail),
             };
             segments_line(segs, inner_width as usize, i + start == cursor, sel_style)
         })
@@ -78,8 +79,15 @@ fn list_title(app: &App, cands: &[Candidate], rows: usize) -> String {
         .iter()
         .filter(|c| matches!(c, Candidate::Shortcut { .. }))
         .count();
+    let apps = shown
+        .iter()
+        .filter(|c| matches!(c, Candidate::App { .. }))
+        .count();
     if app.input.trim().is_empty() {
         return format!(" recent · {hist} history ");
+    }
+    if apps > 0 {
+        return format!(" matches · {hist} history · {shortcuts} shortcut · {apps} app ");
     }
     format!(" matches · {hist} history · {shortcuts} shortcut ")
 }
@@ -111,6 +119,22 @@ fn shortcut_row_segments(alias: &str, key: &str) -> Vec<(String, Style)> {
     vec![
         ("↳ ".into(), Style::new().fg(MUTED)),
         (format!("{alias} {key}"), Style::new().fg(ACCENT)),
+    ]
+}
+
+/// Live desktop-application row: `◈ Name  detail`.
+fn app_row_segments(name: &str, detail: &str) -> Vec<(String, Style)> {
+    if detail.is_empty() || detail.eq_ignore_ascii_case(name) {
+        return vec![
+            ("◈ ".into(), Style::new().fg(MUTED)),
+            (name.to_string(), Style::new().fg(ACCENT)),
+        ];
+    }
+    vec![
+        ("◈ ".into(), Style::new().fg(MUTED)),
+        (name.to_string(), Style::new().fg(ACCENT)),
+        ("  ".into(), Style::new().fg(MUTED)),
+        (detail.to_string(), Style::new().fg(MUTED)),
     ]
 }
 
