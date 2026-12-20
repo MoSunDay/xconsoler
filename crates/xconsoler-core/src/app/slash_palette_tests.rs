@@ -5,7 +5,7 @@
 use super::*;
 use crate::action::on_key;
 use crate::storage::Store;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::input::{key_press, KeyCode, KeyMods};
 use tempfile::TempDir;
 
 fn setup() -> (App, TempDir, std::path::PathBuf) {
@@ -107,12 +107,12 @@ fn esc_closes_the_list_and_enter_still_runs_the_top_match() {
     shown(&mut app);
     type_str(&mut app, "/set", &path);
 
-    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let esc = key_press(KeyCode::Esc, KeyMods::NONE);
     let action = on_key(&app, esc);
     apply(&mut app, action, Platform::Linux, &path);
     assert_eq!(app.palette, None, "Esc closed the list");
 
-    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let enter = key_press(KeyCode::Enter, KeyMods::NONE);
     let action = on_key(&app, enter);
     apply(&mut app, action, Platform::Linux, &path);
     assert!(

@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use crossterm::event::KeyEvent;
+use crate::input::KeyPress;
 
 use crate::alias;
 use crate::platform;
@@ -102,7 +102,7 @@ fn resolve(store: &mut Store, effect: Effect) -> (Effect, Option<(bool, String)>
 /// Route one key event to the settings page, apply its effect, persist when
 /// the store changed. The store returned by the pure transition replaces
 /// `app.store` wholesale.
-pub fn apply(app: &mut App, key: KeyEvent, path: &Path) {
+pub fn apply(app: &mut App, key: KeyPress, path: &Path) {
     let Mode::Settings(st) = std::mem::replace(&mut app.mode, Mode::Normal) else {
         return;
     };
@@ -142,15 +142,15 @@ mod tests {
     use crate::platform::Platform;
     use crate::settings::Settings;
     use crate::state;
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use crate::input::{key_press, KeyCode, KeyMods};
     use tempfile::TempDir;
 
-    fn key(code: KeyCode) -> KeyEvent {
-        KeyEvent::new(code, KeyModifiers::NONE)
+    fn key(code: KeyCode) -> KeyPress {
+        key_press(code, KeyMods::NONE)
     }
 
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    fn ctrl(c: char) -> KeyPress {
+        key_press(KeyCode::Char(c), KeyMods::CONTROL)
     }
 
     /// App on the settings page, cursor on the first stored alias (`br`).

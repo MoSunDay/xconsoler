@@ -3,10 +3,11 @@
 //! `e` edit-wizard coverage lives in `settings/edit_tests.rs`.
 
 use super::*;
+use crate::input::{key_with_kind, KeyKind};
 use crate::platform::Platform;
 
-fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
+fn key(code: KeyCode) -> KeyPress {
+    key_press(code, KeyMods::NONE)
 }
 
 fn store_with_t() -> Store {
@@ -319,12 +320,7 @@ fn q_and_esc_back_ctrl_c_quits() {
         Effect::Back
     );
     assert_eq!(
-        handle_key(
-            &new(),
-            &store,
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
-        )
-        .2,
+        handle_key(&new(), &store, key_press(KeyCode::Char('c'), KeyMods::CONTROL)).2,
         Effect::Quit
     );
 }
@@ -334,13 +330,13 @@ fn q_and_esc_back_ctrl_c_quits() {
 #[test]
 fn modified_char_keys_do_not_fire_list_actions() {
     let (st, store) = on_t();
-    let alt_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT);
+    let alt_d = key_press(KeyCode::Char('d'), KeyMods::ALT);
     assert_eq!(
         handle_key(&st, &store, alt_d),
         (st.clone(), store.clone(), Effect::None),
         "Alt+D must not delete the selection"
     );
-    let alt_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT);
+    let alt_k = key_press(KeyCode::Char('k'), KeyMods::ALT);
     assert_eq!(
         handle_key(&st, &store, alt_k),
         (st.clone(), store.clone(), Effect::None),
@@ -348,7 +344,7 @@ fn modified_char_keys_do_not_fire_list_actions() {
     );
 
     for c in ['k', 'j', 'q', 'n', 's', 'a', 't', 'e'] {
-        let ctrl = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let ctrl = key_press(KeyCode::Char(c), KeyMods::CONTROL);
         assert_eq!(
             handle_key(&st, &store, ctrl),
             (st.clone(), store.clone(), Effect::None),
@@ -361,7 +357,7 @@ fn modified_char_keys_do_not_fire_list_actions() {
 #[test]
 fn alt_word_motions_reach_the_form_but_stay_dead_on_the_list() {
     let (st, store) = on_t();
-    let alt_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT);
+    let alt_d = key_press(KeyCode::Char('d'), KeyMods::ALT);
     assert_eq!(
         handle_key(&st, &store, alt_d),
         (st.clone(), store.clone(), Effect::None),
@@ -374,7 +370,7 @@ fn alt_word_motions_reach_the_form_but_stay_dead_on_the_list() {
     let form = st.form.as_ref().expect("edit wizard open");
     assert_eq!(form.caret, "printf %s {input}".chars().count());
 
-    let alt_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT);
+    let alt_b = key_press(KeyCode::Char('b'), KeyMods::ALT);
     let (st, _, eff) = handle_key(&st, &store, alt_b);
     assert_eq!(eff, Effect::None);
     let form = st.form.as_ref().expect("form still open");
@@ -394,28 +390,16 @@ fn alt_word_motions_reach_the_form_but_stay_dead_on_the_list() {
 #[test]
 fn ctrl_c_still_quits_from_the_list() {
     let (st, store) = on_t();
-    let (_, _, eff) = handle_key(
-        &st,
-        &store,
-        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-    );
+    let (_, _, eff) = handle_key(&st, &store, key_press(KeyCode::Char('c'), KeyMods::CONTROL));
     assert_eq!(eff, Effect::Quit);
-    let (_, _, eff) = handle_key(
-        &st,
-        &store,
-        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
-    );
+    let (_, _, eff) = handle_key(&st, &store, key_press(KeyCode::Char('d'), KeyMods::CONTROL));
     assert_eq!(eff, Effect::Quit);
 }
 
 #[test]
 fn release_events_are_ignored() {
     let store = store_with_t();
-    let release = KeyEvent::new_with_kind(
-        KeyCode::Char('d'),
-        KeyModifiers::NONE,
-        KeyEventKind::Release,
-    );
+    let release = key_with_kind(KeyCode::Char('d'), KeyMods::NONE, KeyKind::Release);
     let (st, s2, eff) = handle_key(&new(), &store, release);
     assert_eq!((st, eff), (new(), Effect::None));
     assert_eq!(s2, store);

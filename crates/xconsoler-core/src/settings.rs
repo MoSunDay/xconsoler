@@ -8,7 +8,9 @@
 //! [`Effect::Save`] and pushes data-carrying effects through the
 //! `alias::` helpers).
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{is_press, KeyCode, KeyPress};
+#[cfg(test)]
+use crate::input::{key_press, KeyMods};
 
 use crate::alias::{self, AliasDef};
 use crate::platform::{self, Platform};
@@ -137,8 +139,8 @@ pub fn rows(aliases: &[AliasDef], expanded: Option<usize>) -> Vec<Row> {
 }
 
 /// One key transition over the whole page (list or form).
-pub fn handle_key(st: &Settings, store: &Store, key: KeyEvent) -> (Settings, Store, Effect) {
-    if key.kind != KeyEventKind::Press {
+pub fn handle_key(st: &Settings, store: &Store, key: KeyPress) -> (Settings, Store, Effect) {
+    if !is_press(&key) {
         return (st.clone(), store.clone(), Effect::None);
     }
     // ALT belongs to the launcher: the wake hotkey keeps working on this
@@ -146,7 +148,7 @@ pub fn handle_key(st: &Settings, store: &Store, key: KeyEvent) -> (Settings, Sto
     // would fire instead. The wizard's input line is the exception: Alt+B /
     // Alt+F must reach the form as word motions. Every other ALT key stays a
     // no-op there too, because the form's plain-char arm excludes alt.
-    if key.modifiers.contains(KeyModifiers::ALT) && st.form.is_none() {
+    if key.mods.alt && st.form.is_none() {
         return (st.clone(), store.clone(), Effect::None);
     }
     match st.form.as_ref() {
@@ -155,7 +157,7 @@ pub fn handle_key(st: &Settings, store: &Store, key: KeyEvent) -> (Settings, Sto
     }
 }
 
-fn list_key(st: &Settings, store: &Store, key: KeyEvent) -> (Settings, Store, Effect) {
+fn list_key(st: &Settings, store: &Store, key: KeyPress) -> (Settings, Store, Effect) {
     let aliases = view(store);
     let cur_rows = rows(&aliases, st.expanded);
     let mut next = Settings {
@@ -167,7 +169,7 @@ fn list_key(st: &Settings, store: &Store, key: KeyEvent) -> (Settings, Store, Ef
     };
     let mut store = store.clone();
     let mut effect = Effect::None;
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let ctrl = key.mods.ctrl;
 
     match key.code {
         KeyCode::Char('c') if ctrl => effect = Effect::Quit,
@@ -334,7 +336,7 @@ fn delete_row(rows: &[Row], st: &Settings, store: &mut Store, next: &mut Setting
     }
 }
 
-fn form_key(st: &Settings, form: &Form, store: &Store, key: KeyEvent) -> (Settings, Store, Effect) {
+fn form_key(st: &Settings, form: &Form, store: &Store, key: KeyPress) -> (Settings, Store, Effect) {
     let (next_form, outcome) = settings_form::handle_key(form, store, key);
     let list = |form: Option<Form>, status: Option<(bool, String)>| Settings {
         form,

@@ -1,6 +1,6 @@
-//! Pure key mapping: `KeyEvent` -> [`Action`]. No state is mutated here.
+//! Pure key mapping: `KeyPress` -> [`Action`]. No state is mutated here.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{is_press, mods_is_empty, KeyCode, KeyPress};
 
 use crate::keyspec;
 use crate::state::{App, Visibility};
@@ -29,17 +29,17 @@ pub enum Action {
     MoveDown,
 }
 
-/// Map a key event to an action. Only `KeyEventKind::Press` is honoured —
+/// Map a key event to an action. Only `KeyKind::Press` is honoured —
 /// without the filter, terminals that also report Release/Repeat would fire
 /// every mapping twice (the opencoder `input.rs` lesson).
-pub fn on_key(app: &App, key: KeyEvent) -> Action {
-    if key.kind != KeyEventKind::Press {
+pub fn on_key(app: &App, key: KeyPress) -> Action {
+    if !is_press(&key) {
         return Action::Nop;
     }
 
     // Esc (unmodified): an open palette closes first; summon mode quits,
     // otherwise it toggles the bar.
-    if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+    if key.code == KeyCode::Esc && mods_is_empty(key.mods) {
         if app.palette.is_some() {
             return Action::ClosePalette;
         }
@@ -78,9 +78,9 @@ pub fn on_key(app: &App, key: KeyEvent) -> Action {
     }
 }
 
-fn hidden_key(key: KeyEvent) -> Action {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+fn hidden_key(key: KeyPress) -> Action {
+    let ctrl = key.mods.ctrl;
+    let alt = key.mods.alt;
     match key.code {
         KeyCode::Char('c') if ctrl => Action::Quit,
         // Alt+Ctrl+D is a mistyped Alt+D: keep it a no-op, do not quit.
@@ -89,9 +89,9 @@ fn hidden_key(key: KeyEvent) -> Action {
     }
 }
 
-fn shown_key(app: &App, key: KeyEvent) -> Action {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+fn shown_key(app: &App, key: KeyPress) -> Action {
+    let ctrl = key.mods.ctrl;
+    let alt = key.mods.alt;
     match key.code {
         KeyCode::Enter => {
             if app.palette.is_some() {
@@ -105,8 +105,8 @@ fn shown_key(app: &App, key: KeyEvent) -> Action {
         KeyCode::Esc => Action::ToggleBar,
         KeyCode::Up => Action::MoveUp,
         KeyCode::Down | KeyCode::Tab => Action::MoveDown,
-        KeyCode::Backspace if key.modifiers.is_empty() => Action::Backspace,
-        KeyCode::Delete if key.modifiers.is_empty() => Action::DeleteForward,
+        KeyCode::Backspace if mods_is_empty(key.mods) => Action::Backspace,
+        KeyCode::Delete if mods_is_empty(key.mods) => Action::DeleteForward,
         // Ctrl/Alt + arrows are word motions, bare arrows char motions.
         KeyCode::Left if ctrl || alt => Action::Motion(Motion::WordLeft),
         KeyCode::Right if ctrl || alt => Action::Motion(Motion::WordRight),
@@ -141,14 +141,15 @@ fn shown_key(app: &App, key: KeyEvent) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{key_press, key_with_kind, KeyKind, KeyMods as KeyModifiers};
     use crate::state;
 
-    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, modifiers)
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyPress {
+        key_press(code, modifiers)
     }
 
-    fn release(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Release)
+    fn release(code: KeyCode, modifiers: KeyModifiers) -> KeyPress {
+        key_with_kind(code, modifiers, KeyKind::Release)
     }
 
     /// Non-summon app parked in Hidden (apps start Shown; hide explicitly).

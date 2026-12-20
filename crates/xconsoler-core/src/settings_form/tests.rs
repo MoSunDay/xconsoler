@@ -5,12 +5,12 @@
 use super::*;
 use crate::platform::Platform;
 
-fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
+fn key(code: KeyCode) -> KeyPress {
+    key_press(code, KeyMods::NONE)
 }
 
-fn ctrl(c: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+fn ctrl(c: char) -> KeyPress {
+    key_press(KeyCode::Char(c), KeyMods::CONTROL)
 }
 
 fn type_str(f: &Form, s: &str, store: &Store) -> Form {

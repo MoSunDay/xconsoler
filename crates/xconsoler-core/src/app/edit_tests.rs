@@ -6,7 +6,7 @@ use super::*;
 use crate::action::on_key;
 use crate::storage::Store;
 use crate::textedit::Motion;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::input::{key_press, KeyCode, KeyMods};
 use tempfile::TempDir;
 
 fn setup() -> (App, TempDir, std::path::PathBuf) {
@@ -137,7 +137,7 @@ fn set_input_puts_the_caret_at_the_end() {
 fn readline_keys_reach_the_input_through_on_key() {
     let (mut app, _dir, path) = setup();
     let press = |app: &mut App, c: char| {
-        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let key = key_press(KeyCode::Char(c), KeyMods::CONTROL);
         let action = on_key(app, key);
         apply(app, action, Platform::Linux, &path);
     };

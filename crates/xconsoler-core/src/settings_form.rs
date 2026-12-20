@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{is_press, mods_is_empty, KeyCode, KeyPress};
+#[cfg(test)]
+use crate::input::{key_press, KeyMods};
 
 use crate::alias::{self, AliasDef};
 use crate::platform::{self, Platform};
@@ -201,12 +203,12 @@ pub fn step_count(f: &Form) -> usize {
 ///
 /// The bottom line is readline-style: a real char-index caret, char/word
 /// motions, and the shell's edit keys. Ctrl+D / Ctrl+C quit in any state.
-pub fn handle_key(f: &Form, store: &Store, key: KeyEvent) -> (Form, FormOutcome) {
-    if key.kind != KeyEventKind::Press {
+pub fn handle_key(f: &Form, store: &Store, key: KeyPress) -> (Form, FormOutcome) {
+    if !is_press(&key) {
         return (f.clone(), FormOutcome::Active);
     }
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let ctrl = key.mods.ctrl;
+    let alt = key.mods.alt;
     // Alt+Ctrl is an undefined combination: the bar treats it as a no-op.
     if ctrl && alt {
         return (f.clone(), FormOutcome::Active);
@@ -217,7 +219,7 @@ pub fn handle_key(f: &Form, store: &Store, key: KeyEvent) -> (Form, FormOutcome)
         KeyCode::Char('d') if ctrl && !alt => (next, FormOutcome::Quit),
         KeyCode::Esc => (next, FormOutcome::Cancel),
         KeyCode::Enter => advance(f, store),
-        KeyCode::Backspace if key.modifiers.is_empty() => {
+        KeyCode::Backspace if mods_is_empty(key.mods) => {
             edit_with(&mut next, textedit::backspace);
             (next, FormOutcome::Active)
         }

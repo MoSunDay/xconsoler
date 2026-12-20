@@ -2,21 +2,19 @@
 //! char/word motions, kill keys and the readline control keys. Split out of
 //! `settings_form.rs` so both files stay within the size budget.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
 use super::*;
 use crate::platform::Platform;
 
-fn key(code: KeyCode) -> KeyEvent {
-    KeyEvent::new(code, KeyModifiers::NONE)
+fn key(code: KeyCode) -> KeyPress {
+    key_press(code, KeyMods::NONE)
 }
 
-fn ctrl(c: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+fn ctrl(c: char) -> KeyPress {
+    key_press(KeyCode::Char(c), KeyMods::CONTROL)
 }
 
-fn alt(c: char) -> KeyEvent {
-    KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+fn alt(c: char) -> KeyPress {
+    key_press(KeyCode::Char(c), KeyMods::ALT)
 }
 
 fn type_str(f: &Form, s: &str, store: &Store) -> Form {
@@ -110,10 +108,10 @@ fn word_motions_use_ctrl_arrows_and_alt_b_f() {
     let (f, _) = handle_key(&f, &store, alt('a'));
     assert_eq!(f.caret, 4, "unmapped Alt keys stay no-ops");
 
-    let ctrl_right = KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL);
-    let ctrl_left = KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL);
-    let alt_right = KeyEvent::new(KeyCode::Right, KeyModifiers::ALT);
-    let alt_left = KeyEvent::new(KeyCode::Left, KeyModifiers::ALT);
+    let ctrl_right = key_press(KeyCode::Right, KeyMods::CONTROL);
+    let ctrl_left = key_press(KeyCode::Left, KeyMods::CONTROL);
+    let alt_right = key_press(KeyCode::Right, KeyMods::ALT);
+    let alt_left = key_press(KeyCode::Left, KeyMods::ALT);
     let (f, _) = handle_key(&f, &store, ctrl_right);
     assert_eq!(f.caret, 10, "Ctrl+Right = word right");
     let (f, _) = handle_key(&f, &store, ctrl_left);

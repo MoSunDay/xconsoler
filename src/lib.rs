@@ -1,32 +1,17 @@
-pub mod action;
-pub mod alias;
-pub mod app;
-pub mod bookmarks;
-pub mod clipboard;
-pub mod colon;
-pub mod commands;
+pub use xconsoler_core::{
+    action, alias, app, app_colon, bookmarks, clipboard, colon, commands, exec, fuzzy, history,
+    input, keyspec, launch, matcher, platform, plugins, run, settings, settings_apply,
+    settings_form, state, storage, textedit,
+};
+
 pub mod escguard;
-pub mod exec;
 pub mod fit;
 pub mod fit_tmux;
-pub mod fuzzy;
-pub mod history;
-pub mod keyspec;
-pub mod launch;
-pub mod matcher;
-pub mod platform;
-pub mod plugins;
 pub mod render;
 pub mod render_list;
 #[cfg(test)]
 pub(crate) mod render_testkit;
-pub mod run;
-pub mod settings;
-pub mod settings_apply;
-pub mod settings_form;
 pub mod settings_view;
-pub mod state;
-pub mod storage;
 pub mod term;
-pub mod textedit;
 pub mod theme;
+pub mod tui_input;

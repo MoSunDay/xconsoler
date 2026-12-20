@@ -1015,11 +1015,21 @@ name = "xconsoler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossterm",
+ "ratatui",
+ "tempfile",
+ "unicode-width 0.2.0",
+ "xconsoler-core",
+]
+
+[[package]]
+name = "xconsoler-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "arboard",
  "base64",
- "crossterm",
  "dirs",
- "ratatui",
  "serde",
  "serde_json",
  "tempfile",

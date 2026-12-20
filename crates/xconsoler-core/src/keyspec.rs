@@ -1,7 +1,7 @@
 //! Wake-key specification: parse (`"alt+d"`), describe, match against
 //! `KeyEvent`s, and render as a readline escape sequence for `bind`/`bindkey`.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::input::{is_press, KeyCode, KeyPress};
 
 /// A key spec (wake key / command-palette key): one alphanumeric char plus
 /// exactly one modifier (`alt` xor `ctrl`). Produced by [`parse`]; plain
@@ -76,11 +76,11 @@ pub fn describe(k: &KeySpec) -> String {
 
 /// True when `key` is exactly the wake key: a `Press` of the spec's char
 /// (case-insensitive) with the exact alt/ctrl modifiers — SHIFT is ignored.
-pub fn matches(k: &KeySpec, key: &KeyEvent) -> bool {
-    key.kind == KeyEventKind::Press
+pub fn matches(k: &KeySpec, key: &KeyPress) -> bool {
+    is_press(key)
         && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&k.ch))
-        && key.modifiers.contains(KeyModifiers::ALT) == k.alt
-        && key.modifiers.contains(KeyModifiers::CONTROL) == k.ctrl
+        && key.mods.alt == k.alt
+        && key.mods.ctrl == k.ctrl
 }
 
 /// Readline escape text as written inside `bind`/`bindkey`: `"\\ed"` for
@@ -101,6 +101,7 @@ fn invalid(spec: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{key_press, key_with_kind, KeyKind, KeyMods};
 
     #[test]
     fn parse_accepts_alt_and_ctrl() {
@@ -171,57 +172,32 @@ mod tests {
     #[test]
     fn matches_exact_modifier_char_and_kind() {
         let k = parse("alt+d").unwrap();
-        assert!(matches(
-            &k,
-            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT)
-        ));
-        assert!(matches(
-            &k,
-            &KeyEvent::new(KeyCode::Char('D'), KeyModifiers::ALT)
-        ));
+        assert!(matches(&k, &key_press(KeyCode::Char('d'), KeyMods::ALT)));
+        assert!(matches(&k, &key_press(KeyCode::Char('D'), KeyMods::ALT)));
         // SHIFT riding along is ignored.
-        let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
-        assert!(matches(&k, &KeyEvent::new(KeyCode::Char('d'), alt_shift)));
+        let alt_shift = KeyMods::ALT | KeyMods::SHIFT;
+        assert!(matches(&k, &key_press(KeyCode::Char('d'), alt_shift)));
     }
 
     #[test]
     fn matches_rejects_wrong_char_modifiers_or_kind() {
         let k = parse("alt+d").unwrap();
         // wrong char
-        assert!(!matches(
-            &k,
-            &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)
-        ));
+        assert!(!matches(&k, &key_press(KeyCode::Char('x'), KeyMods::ALT)));
         // ctrl riding along
-        let alt_ctrl = KeyModifiers::ALT | KeyModifiers::CONTROL;
-        assert!(!matches(&k, &KeyEvent::new(KeyCode::Char('d'), alt_ctrl)));
+        let alt_ctrl = KeyMods::ALT | KeyMods::CONTROL;
+        assert!(!matches(&k, &key_press(KeyCode::Char('d'), alt_ctrl)));
         // no modifier
-        assert!(!matches(
-            &k,
-            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)
-        ));
+        assert!(!matches(&k, &key_press(KeyCode::Char('d'), KeyMods::NONE)));
         // ctrl-only spec does not match alt-only press
         let g = parse("ctrl+g").unwrap();
-        assert!(!matches(
-            &g,
-            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::ALT)
-        ));
-        assert!(matches(
-            &g,
-            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)
-        ));
+        assert!(!matches(&g, &key_press(KeyCode::Char('g'), KeyMods::ALT)));
+        assert!(matches(&g, &key_press(KeyCode::Char('g'), KeyMods::CONTROL)));
         // non-char codes and non-press kinds
+        assert!(!matches(&k, &key_press(KeyCode::Esc, KeyMods::ALT)));
         assert!(!matches(
             &k,
-            &KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT)
-        ));
-        assert!(!matches(
-            &k,
-            &KeyEvent::new_with_kind(
-                KeyCode::Char('d'),
-                KeyModifiers::ALT,
-                crossterm::event::KeyEventKind::Release
-            )
+            &key_with_kind(KeyCode::Char('d'), KeyMods::ALT, KeyKind::Release)
         ));
     }
 }

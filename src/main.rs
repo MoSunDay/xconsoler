@@ -20,12 +20,14 @@ use xconsoler::app;
 use xconsoler::escguard::{self, EscGuard};
 use xconsoler::fit;
 use xconsoler::fit_tmux;
+use xconsoler::input::KeyPress;
 use xconsoler::keyspec::{self, KeySpec};
 use xconsoler::platform;
 use xconsoler::render;
 use xconsoler::state::{self, App, Mode};
 use xconsoler::storage;
 use xconsoler::term::TerminalGuard;
+use xconsoler::tui_input;
 
 mod cli;
 
@@ -131,7 +133,7 @@ fn main() {
 /// any page instead of hitting the page's plain-char arms (Alt+D used to
 /// delete the selection). The command key is deliberately *not* exempt - it
 /// would open the palette over the settings page.
-fn settings_page_owns(app: &App, key: &KeyEvent) -> bool {
+fn settings_page_owns(app: &App, key: &KeyPress) -> bool {
     matches!(&app.mode, Mode::Settings(_)) && !keyspec::matches(&app.wake, key)
 }
 
@@ -209,7 +211,10 @@ fn run(
                 Event::Key(key) => {
                     let mut events = guard.feed(key);
                     events.extend(resolve_held(&mut guard)?);
-                    for key in events {
+                    for raw_key in events {
+                        let Some(key) = tui_input::from_crossterm_key(raw_key) else {
+                            continue;
+                        };
                         if settings_page_owns(&app, &key) {
                             // The settings page owns its keys; its pure transition
                             // returns the new state + store (applied in place).
@@ -452,34 +457,25 @@ mod tests {
 
     #[test]
     fn wake_key_stays_global_on_the_settings_page() {
-        use crossterm::event::KeyCode;
+        use xconsoler::input::{key_press, KeyCode, KeyMods};
 
         let mut app = state::new(storage::Store::default(), false);
         app.mode = Mode::Settings(Box::new(xconsoler::settings::new()));
-        let d = |mods| KeyEvent::new(KeyCode::Char('d'), mods);
+        let d = |mods| key_press(KeyCode::Char('d'), mods);
 
         // The wake key falls through to the launcher even on the page.
-        assert!(!settings_page_owns(
-            &app,
-            &d(crossterm::event::KeyModifiers::ALT)
-        ));
+        assert!(!settings_page_owns(&app, &d(KeyMods::ALT)));
         // Plain keys (and any other combo) stay with the page.
-        assert!(settings_page_owns(
-            &app,
-            &d(crossterm::event::KeyModifiers::NONE)
-        ));
+        assert!(settings_page_owns(&app, &d(KeyMods::NONE)));
         // The command key is not exempt: opening the palette over the page
         // would leave the two screens fighting.
         app.command = keyspec::parse("ctrl+k").unwrap();
         assert!(settings_page_owns(
             &app,
-            &KeyEvent::new(KeyCode::Char('k'), crossterm::event::KeyModifiers::CONTROL)
+            &key_press(KeyCode::Char('k'), KeyMods::CONTROL)
         ));
         // Normal mode never routes to the page.
         app.mode = Mode::Normal;
-        assert!(!settings_page_owns(
-            &app,
-            &d(crossterm::event::KeyModifiers::NONE)
-        ));
+        assert!(!settings_page_owns(&app, &d(KeyMods::NONE)));
     }
 }
