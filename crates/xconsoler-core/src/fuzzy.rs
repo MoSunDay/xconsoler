@@ -11,39 +11,52 @@
 //!
 //! A non-matching needle yields `None`; an empty needle yields `Some(0)`.
 
-/// Score `needle` against `haystack` (both compared case-insensitively).
+/// Score `needle` against `haystack` (both compared case-insensitively) with
+/// zero heap allocations.
 pub fn score(needle: &str, haystack: &str) -> Option<i32> {
-    let n: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
-    if n.is_empty() {
+    if needle.is_empty() {
         return Some(0);
     }
-    let h: Vec<char> = haystack.chars().map(|c| c.to_ascii_lowercase()).collect();
 
-    let mut total = 0i32;
-    if h.len() >= n.len() && h[..n.len()] == n[..] {
-        total += 8; // haystack starts with the needle
+    let mut is_prefix = true;
+    let mut h_pref = haystack.chars();
+    for nc in needle.chars() {
+        match h_pref.next() {
+            Some(hc) if hc.eq_ignore_ascii_case(&nc) => {}
+            _ => {
+                is_prefix = false;
+                break;
+            }
+        }
     }
+    let mut total = if is_prefix { 8i32 } else { 0i32 };
 
-    let mut search_from = 0usize;
+    let mut h_chars = haystack.chars().enumerate();
     let mut prev_hit: Option<usize> = None;
-    for &nc in &n {
-        let hit = h[search_from..]
-            .iter()
-            .position(|&c| c == nc)
-            .map(|i| search_from + i);
-        let pos = hit?;
+    let mut prev_char: Option<char> = None;
+    for nc in needle.chars() {
+        let n_low = nc.to_ascii_lowercase();
+        let mut matched = None;
+        for (pos, hc) in h_chars.by_ref() {
+            let before = prev_char;
+            prev_char = Some(hc);
+            if hc.to_ascii_lowercase() == n_low {
+                matched = Some((pos, before));
+                break;
+            }
+        }
+        let (pos, before) = matched?;
         let mut s = 3i32;
         if let Some(prev) = prev_hit {
             if pos == prev + 1 {
                 s += 1; // consecutive hit
             }
         }
-        if pos == 0 || matches!(h[pos - 1], ' ' | '-' | '_' | '/' | '.') {
+        if pos == 0 || matches!(before, Some(' ' | '-' | '_' | '/' | '.')) {
             s += 5; // word start
         }
         total += s;
         prev_hit = Some(pos);
-        search_from = pos + 1;
     }
     Some(total)
 }

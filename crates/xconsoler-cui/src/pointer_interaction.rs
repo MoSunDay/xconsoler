@@ -59,13 +59,7 @@ pub fn apply_pointer(
             }
         }
         PointerEvent::Scroll { delta_y, .. } => {
-            let step: i32 = if delta_y > 0.0 {
-                1
-            } else if delta_y < 0.0 {
-                -1
-            } else {
-                0
-            };
+            let step = accumulate_scroll_step(view, delta_y, theme.typo.row_h);
             PointerOutcome {
                 dirty: step != 0 && scroll_by(app, view, step),
                 ..PointerOutcome::default()
@@ -250,4 +244,30 @@ fn scroll_by(app: &mut App, view: &mut CuiViewState, delta: i32) -> bool {
             changed
         }
     }
+}
+
+/// Convert discrete mouse wheel detents (`±1..±3` whole lines) directly into
+/// row steps while smoothing continuous touchpad/trackpad pixel deltas via
+/// fixed-point accumulation (`row_h * 10` tenths per row).
+fn accumulate_scroll_step(view: &mut CuiViewState, delta_y: f32, row_h: u32) -> i32 {
+    if !delta_y.is_finite() || delta_y == 0.0 {
+        return 0;
+    }
+    if delta_y.fract() == 0.0 && delta_y.abs() <= 3.0 {
+        view.scroll_accum_tenths = 0;
+        return delta_y as i32;
+    }
+    let threshold = (row_h.max(16) as i32) * 10;
+    let delta_tenths = (delta_y * 10.0).round() as i32;
+    if (view.scroll_accum_tenths > 0 && delta_tenths < 0)
+        || (view.scroll_accum_tenths < 0 && delta_tenths > 0)
+    {
+        view.scroll_accum_tenths = 0;
+    }
+    view.scroll_accum_tenths = view.scroll_accum_tenths.saturating_add(delta_tenths);
+    let steps = view.scroll_accum_tenths / threshold;
+    if steps != 0 {
+        view.scroll_accum_tenths -= steps * threshold;
+    }
+    steps
 }

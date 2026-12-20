@@ -21,7 +21,7 @@ use crate::keyboard;
 use crate::pointer;
 use crate::runner_state::{
     dispatch_execute, handle_backdrop_click, handle_focus_change, handle_keyboard_action,
-    render_if_dirty, request_quit, WaylandState,
+    request_quit, WaylandState,
 };
 
 impl SeatHandler for WaylandState {
@@ -101,7 +101,6 @@ impl KeyboardHandler for WaylandState {
         if *surface == self.popup.surface {
             self.last_input_serial = Some(serial);
             handle_focus_change(self, true);
-            render_if_dirty(self);
         }
     }
 
@@ -116,7 +115,6 @@ impl KeyboardHandler for WaylandState {
         if *surface == self.popup.surface {
             cancel_repeat(self);
             handle_focus_change(self, false);
-            render_if_dirty(self);
         }
     }
 
@@ -135,7 +133,6 @@ impl KeyboardHandler for WaylandState {
         let utf8 = event.utf8.as_deref();
         if let Some(act) = keyboard::translate_key(raw, utf8, mods, KeyKind::Press) {
             handle_keyboard_action(self, act);
-            render_if_dirty(self);
             if let Some(rep_act) = keyboard::translate_key(raw, utf8, mods, KeyKind::Repeat) {
                 start_repeat(self, event.raw_code, rep_act);
             }
@@ -243,7 +240,6 @@ impl PointerHandler for WaylandState {
                 }
             }
         }
-        render_if_dirty(self);
     }
 }
 
@@ -278,7 +274,6 @@ impl TouchHandler for WaylandState {
             }
             PointerRouting::Ignore => {}
         }
-        render_if_dirty(self);
     }
 
     fn up(
@@ -300,7 +295,6 @@ impl TouchHandler for WaylandState {
                         y,
                     },
                 );
-                render_if_dirty(self);
             }
         }
     }
@@ -320,7 +314,6 @@ impl TouchHandler for WaylandState {
                 *y = pos.1 as f32;
                 let (lx, ly) = (*x, *y);
                 apply_popup_pointer(self, PointerEvent::Move { x: lx, y: ly });
-                render_if_dirty(self);
             }
         }
     }
@@ -342,7 +335,6 @@ fn start_repeat(st: &mut WaylandState, raw_code: u32, act: keyboard::KeyboardAct
     let timer = Timer::from_duration(Duration::from_millis(350));
     if let Ok(tok) = st.loop_handle.insert_source(timer, move |_, _, state| {
         handle_keyboard_action(state, act);
-        render_if_dirty(state);
         TimeoutAction::ToDuration(Duration::from_millis(40))
     }) {
         st.repeat_timer = Some((raw_code, tok));

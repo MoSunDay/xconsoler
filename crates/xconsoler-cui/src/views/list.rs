@@ -2,14 +2,15 @@
 //! rule, aligned multi-column rows, matched-char highlights, quick badges, and
 //! slim CUI scrollbar.
 
-use xconsoler_core::state::App;
+use xconsoler_core::matcher::Candidate;
+use xconsoler_core::state::{self, App};
 
 use crate::font::{self, CuiFontStack};
 use crate::layout::{scroll_window, BarMetrics};
 use crate::scene::{CuiScene, DrawOp, FontRole, HitZone, Rect};
 use crate::theme::{with_alpha, CuiTheme, Rgba};
 use crate::views::chrome::{center_text_y, paint_scrollbar, push_fill_rr, push_text};
-use crate::views::list_model::{collect_rows, matched_char_mask, RowView};
+use crate::views::list_model::{collect_rows_with_candidates, matched_char_mask, RowView};
 use crate::views::CuiViewState;
 
 const GLYPH_COL_W: u32 = 22;
@@ -25,10 +26,28 @@ pub fn paint_list(
     fonts: &CuiFontStack,
     theme: &CuiTheme,
 ) {
+    let cands = if app.palette.is_none() {
+        state::candidates(app)
+    } else {
+        Vec::new()
+    };
+    paint_list_with_candidates(scene, app, &cands, view, metrics, fonts, theme);
+}
+
+/// Paint candidate/palette list reusing precomputed `cands` for this frame.
+pub(crate) fn paint_list_with_candidates(
+    scene: &mut CuiScene,
+    app: &App,
+    cands: &[Candidate],
+    view: &CuiViewState,
+    metrics: &BarMetrics,
+    fonts: &CuiFontStack,
+    theme: &CuiTheme,
+) {
     if metrics.visible_rows == 0 {
         return;
     }
-    let (title, rows, selected_idx, query) = collect_rows(app, theme);
+    let (title, rows, selected_idx, query) = collect_rows_with_candidates(app, cands, theme);
     let total = rows.len();
     let start = scroll_window(total, metrics.visible_rows, selected_idx, view.scroll_offset);
     if let Some(hdr) = metrics.list_header_rect {

@@ -15,7 +15,7 @@ use winit::window::Window;
 
 use xconsoler_core::alias::AliasDef;
 use xconsoler_core::app as core_app;
-use xconsoler_core::hooks::{self, PlatformHooks};
+use xconsoler_core::hooks::{self, AppCandidateMeta, PlatformHooks};
 use xconsoler_core::ipc::{self, IpcRequest, Owner};
 use xconsoler_core::platform::{self, Platform};
 use xconsoler_core::run;
@@ -24,7 +24,7 @@ use xconsoler_core::state::{self, App, Mode};
 use xconsoler_core::storage::{self, Store};
 use xconsoler_cui::{
     build_scene, default_view_state, empty_scene, kanagawa_wave, load_system_fonts,
-    measure_window_size, rasterize_scene_alloc, CuiFontStack, CuiScene, CuiTheme, CuiViewState,
+    measure_window_size, rasterize_scene, CuiFontStack, CuiScene, CuiTheme, CuiViewState, Rect,
 };
 
 use crate::blit::blit_argb8888_to_rgb32;
@@ -75,6 +75,8 @@ pub(crate) struct ExecDone {
 pub(crate) enum DesktopEvent {
     Ipc(IpcRequest),
     Exec(ExecDone),
+    AppsLoaded(Vec<AppCandidateMeta>),
+    PasteReady(String),
 }
 
 pub(crate) struct HostState {
@@ -87,11 +89,16 @@ pub(crate) struct HostState {
     // Keep `surface` declared before `window` so it drops first.
     pub surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     pub window: Option<Arc<Window>>,
+    pub scratch_argb: Vec<u8>,
+    pub last_surface_size: (u32, u32),
+    pub last_requested_logical: (u32, u32),
+    pub last_ime_rect: Option<Rect>,
     pub modifiers: ModifiersState,
     pub cursor_logical: (f32, f32),
     pub scale: f64,
     pub had_focus: bool,
     pub exec_in_flight: bool,
+    pub paste_in_flight: bool,
     pub dirty: bool,
     pub quit_code: Option<i32>,
     pub _ipc_owner: Option<Owner>,
@@ -168,44 +175,53 @@ pub(crate) fn sync_window_geometry_and_paint(st: &mut HostState) {
     if st.quit_code.is_some() {
         return;
     }
-    let (lw, lh) = measure_window_size(
-        &st.app,
-        &st.view.ime,
-        st.view.logical_max_w,
-        st.view.logical_max_h,
-        &st.cfg.theme,
-    );
-    st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.cfg.theme);
-
-    let Some(win) = st.window.as_ref() else {
-        return;
-    };
-    let cur = win.inner_size().to_logical::<u32>(st.scale);
-    if (cur.width, cur.height) != (lw, lh) {
-        let _ = win.request_inner_size(LogicalSize::new(lw, lh));
-    }
-    if let Some(cr) = st.scene.caret_rect {
-        win.set_ime_cursor_area(
-            LogicalPosition::new(cr.x, cr.y),
-            LogicalSize::new(cr.w.max(2), cr.h.max(16)),
-        );
-    }
-
     let scale_int = (st.scale.round() as u32).clamp(1, 4);
-    let (argb, pw, ph) = rasterize_scene_alloc(&st.scene, &st.fonts, scale_int);
+    let mut pw = st.scene.logical_w.saturating_mul(scale_int);
+    let mut ph = st.scene.logical_h.saturating_mul(scale_int);
+
+    if st.dirty || st.scratch_argb.is_empty() {
+        st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.cfg.theme);
+        let (lw, lh) = (st.scene.logical_w, st.scene.logical_h);
+        if let Some(win) = st.window.as_ref() {
+            if st.last_requested_logical != (lw, lh) {
+                st.last_requested_logical = (lw, lh);
+                let _ = win.request_inner_size(LogicalSize::new(lw, lh));
+            }
+            if st.last_ime_rect != st.scene.caret_rect {
+                st.last_ime_rect = st.scene.caret_rect;
+                if let Some(cr) = st.scene.caret_rect {
+                    win.set_ime_cursor_area(
+                        LogicalPosition::new(cr.x, cr.y),
+                        LogicalSize::new(cr.w.max(2), cr.h.max(16)),
+                    );
+                }
+            }
+        }
+        pw = lw.saturating_mul(scale_int);
+        ph = lh.saturating_mul(scale_int);
+        let needed = (pw as usize) * (ph as usize) * 4;
+        if st.scratch_argb.len() != needed {
+            st.scratch_argb.resize(needed, 0);
+        }
+        rasterize_scene(&st.scene, &st.fonts, scale_int, &mut st.scratch_argb);
+        st.dirty = false;
+    }
+
     let Some(surface) = st.surface.as_mut() else {
         return;
     };
     let (Some(nw), Some(nh)) = (NonZeroU32::new(pw), NonZeroU32::new(ph)) else {
         return;
     };
-    if surface.resize(nw, nh).is_err() {
-        return;
+    if st.last_surface_size != (pw, ph) {
+        if surface.resize(nw, nh).is_err() {
+            return;
+        }
+        st.last_surface_size = (pw, ph);
     }
     if let Ok(mut buf) = surface.buffer_mut() {
-        blit_argb8888_to_rgb32(&argb, &mut buf, st.cfg.theme.palette.surface);
+        blit_argb8888_to_rgb32(&st.scratch_argb, &mut buf, st.cfg.theme.palette.surface);
         let _ = buf.present();
-        st.dirty = false;
     }
 }
 
@@ -249,7 +265,6 @@ fn build_event_loop(overlay_mode: bool) -> Result<EventLoop<DesktopEvent>, Strin
 pub fn run_desktop(mut cfg: DesktopConfig) -> Result<i32, String> {
     let store = storage::load(&cfg.store_path);
     let mut app = state::new(store, true);
-    state::refresh_apps(&mut app, &cfg.hooks);
     if cfg.initial_settings {
         app.mode = Mode::Settings(Box::new(settings::new_for(cfg.platform)));
     }
@@ -267,6 +282,14 @@ pub fn run_desktop(mut cfg: DesktopConfig) -> Result<i32, String> {
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
 
+    // Offload application directory scanning so frame 1 paints immediately.
+    let list_apps = cfg.hooks.list_apps.clone();
+    let apps_proxy = proxy.clone();
+    std::thread::spawn(move || {
+        let apps = list_apps();
+        let _ = apps_proxy.send_event(DesktopEvent::AppsLoaded(apps));
+    });
+
     let ipc_owner = cfg.singleton_owner.take();
     if let Some(owner) = ipc_owner.as_ref() {
         spawn_ipc_listener(owner, proxy.clone());
@@ -281,11 +304,16 @@ pub fn run_desktop(mut cfg: DesktopConfig) -> Result<i32, String> {
         fonts,
         surface: None,
         window: None,
+        scratch_argb: Vec::new(),
+        last_surface_size: (0, 0),
+        last_requested_logical: initial,
+        last_ime_rect: None,
         modifiers: ModifiersState::empty(),
         cursor_logical: (0.0, 0.0),
         scale: 1.0,
         had_focus: false,
         exec_in_flight: false,
+        paste_in_flight: false,
         dirty: true,
         quit_code: None,
         _ipc_owner: ipc_owner,

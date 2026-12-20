@@ -85,7 +85,7 @@ pub fn ranked_candidates_with_apps(
 ) -> Vec<Candidate> {
     let query = input.trim();
     if query.is_empty() {
-        return dedup_by_value(store, aliases, apps, recent_history(store, limit));
+        return dedup_by_value(store, aliases, &[], recent_history(store, limit), limit);
     }
 
     let app_scoped = matcher_app::split_app_alias_query(aliases, input);
@@ -132,12 +132,9 @@ pub fn ranked_candidates_with_apps(
             .chain(direct_shortcuts)
             .chain(strong_apps.into_iter().map(|(_, c)| c))
             .chain(weak_shortcuts)
-            .chain(other_apps.into_iter().map(|(_, c)| c))
-            .collect(),
+            .chain(other_apps.into_iter().map(|(_, c)| c)),
+        limit,
     )
-    .into_iter()
-    .take(limit)
-    .collect()
 }
 
 /// The target text a candidate would run: a history entry resolves its
@@ -169,21 +166,25 @@ fn is_app_alias(def: &AliasDef) -> bool {
         || def.macos.as_deref().is_some_and(launch::is_native)
 }
 
-/// Keep the first row per resolved value and drop the rest - history rows
-/// come first, so a value history already shows never repeats as a shortcut
+/// Keep the first `limit` rows per resolved value and drop duplicates - history
+/// rows come first, so a value history already shows never repeats as a shortcut
 /// or live desktop-app row. Unevaluable rows ([`value_of`] returned `None`)
 /// always stay.
 fn dedup_by_value(
     store: &Store,
     aliases: &[AliasDef],
     apps: &[AppCandidateMeta],
-    cands: Vec<Candidate>,
+    cands: impl IntoIterator<Item = Candidate>,
+    limit: usize,
 ) -> Vec<Candidate> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut seen_apps: HashSet<String> = HashSet::new();
-    cands
-        .into_iter()
-        .filter(|c| match c {
+    let mut out = Vec::with_capacity(limit);
+    for c in cands {
+        if out.len() >= limit {
+            break;
+        }
+        let keep = match &c {
             Candidate::History { idx } => {
                 if let Some(entry) = store.history.get(*idx) {
                     if let Some(def) = alias::resolve(aliases, &entry.alias) {
@@ -193,13 +194,18 @@ fn dedup_by_value(
                                 .to_lowercase();
                             if !target.is_empty() {
                                 seen_apps.insert(target.clone());
+                                let ascii = target.is_ascii();
                                 for meta in apps {
-                                    if meta.name.to_lowercase() == target
-                                        || meta.id.to_lowercase() == target
-                                        || meta
-                                            .exec_hint
-                                            .as_deref()
-                                            .is_some_and(|e| e.to_lowercase() == target)
+                                    let eq = |s: &str| {
+                                        if ascii && s.is_ascii() {
+                                            s.eq_ignore_ascii_case(&target)
+                                        } else {
+                                            s.to_lowercase() == target
+                                        }
+                                    };
+                                    if eq(&meta.name)
+                                        || eq(&meta.id)
+                                        || meta.exec_hint.as_deref().is_some_and(eq)
                                     {
                                         seen_apps.insert(meta.name.to_lowercase());
                                         seen_apps.insert(meta.id.to_lowercase());
@@ -210,12 +216,12 @@ fn dedup_by_value(
                         }
                     }
                 }
-                match value_of(store, aliases, c) {
+                match value_of(store, aliases, &c) {
                     Some(v) => seen.insert(v),
                     None => true,
                 }
             }
-            Candidate::Shortcut { .. } => match value_of(store, aliases, c) {
+            Candidate::Shortcut { .. } => match value_of(store, aliases, &c) {
                 Some(v) => seen.insert(v),
                 None => true,
             },
@@ -228,15 +234,20 @@ fn dedup_by_value(
                     || seen_apps.contains(&name_l)
                     || seen_apps.contains(source)
                 {
-                    return false;
+                    false
+                } else {
+                    seen_apps.insert(id_l);
+                    seen_apps.insert(name_l);
+                    seen_apps.insert(source.clone());
+                    seen.insert(source.clone())
                 }
-                seen_apps.insert(id_l);
-                seen_apps.insert(name_l);
-                seen_apps.insert(source.clone());
-                seen.insert(source.clone())
             }
-        })
-        .collect()
+        };
+        if keep {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Rank candidates for `query` (whitespace-trimmed): the same rule as

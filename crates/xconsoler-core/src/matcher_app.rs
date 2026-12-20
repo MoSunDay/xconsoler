@@ -110,13 +110,13 @@ pub fn rank_apps_scored(
         return Vec::new();
     }
     let token = normalize(query);
-    let mut scored: Vec<(u8, bool, &AppCandidateMeta)> = if token.is_empty() {
+    let mut scored: Vec<(u8, bool, String, &AppCandidateMeta)> = if token.is_empty() {
         if !list_all_if_empty {
             return Vec::new();
         }
         apps.iter()
             .filter(|m| !m.no_display)
-            .map(|m| (1u8, false, m))
+            .map(|m| (1u8, false, m.name.to_lowercase(), m))
             .collect()
     } else {
         apps.iter()
@@ -128,7 +128,7 @@ pub fn rank_apps_scored(
                 if m.no_display && s < 4 {
                     return None;
                 }
-                Some((s, m.no_display, m))
+                Some((s, m.no_display, m.name.to_lowercase(), m))
             })
             .collect()
     };
@@ -136,16 +136,16 @@ pub fn rank_apps_scored(
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then(a.1.cmp(&b.1))
-            .then(a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
-            .then(a.2.id.cmp(&b.2.id))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.id.cmp(&b.3.id))
     });
 
     let mut seen = HashSet::new();
     scored
         .into_iter()
-        .filter(|(_, _, m)| seen.insert((m.name.to_lowercase(), m.source.clone())))
+        .filter(|(_, _, name_l, m)| seen.insert((name_l.clone(), m.source.clone())))
         .take(limit)
-        .map(|(score, _, m)| {
+        .map(|(score, _, _, m)| {
             (
                 score,
                 Candidate::App {

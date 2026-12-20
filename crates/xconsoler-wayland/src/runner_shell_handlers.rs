@@ -39,7 +39,7 @@ use xconsoler_core::state::Mode;
 use crate::backdrop;
 use crate::ime as wl_ime;
 use crate::runner_state::{
-    complete_pending_activation, handle_ime_event, render_if_dirty, request_quit, WaylandState,
+    complete_pending_activation, handle_ime_event, request_quit, WaylandState,
 };
 use crate::surface;
 
@@ -55,7 +55,6 @@ impl CompositorHandler for WaylandState {
             && surface::apply_scale(&mut self.popup, new_factor, &mut self.surface_hooks)
         {
             self.dirty = true;
-            render_if_dirty(self);
         }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
@@ -104,14 +103,16 @@ impl LayerShellHandler for WaylandState {
             }
             return;
         }
-        surface::apply_configure(
+        let first_cfg = !self.popup.configured;
+        let resized = surface::apply_configure(
             &mut self.popup,
             configure.new_size.0,
             configure.new_size.1,
             &mut self.surface_hooks,
         );
-        self.dirty = true;
-        render_if_dirty(self);
+        if first_cfg || resized {
+            self.dirty = true;
+        }
     }
 }
 
@@ -130,15 +131,17 @@ impl WindowHandler for WaylandState {
     ) {
         let w = configure.new_size.0.map(|v| v.get()).unwrap_or(0);
         let h = configure.new_size.1.map(|v| v.get()).unwrap_or(0);
-        surface::apply_configure(&mut self.popup, w, h, &mut self.surface_hooks);
-        self.dirty = true;
-        render_if_dirty(self);
+        let first_cfg = !self.popup.configured;
+        let resized = surface::apply_configure(&mut self.popup, w, h, &mut self.surface_hooks);
+        if first_cfg || resized {
+            self.dirty = true;
+        }
     }
 }
 
 impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WaylandState {
     fn event(
-        state: &mut Self,
+        _state: &mut Self,
         _: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
         free: &Arc<AtomicBool>,
@@ -147,9 +150,6 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WaylandState {
     ) {
         if let wl_buffer::Event::Release = event {
             free.store(true, Ordering::SeqCst);
-            if state.dirty {
-                render_if_dirty(state);
-            }
         }
     }
 }
@@ -217,7 +217,6 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                         &ImeEvent::Commit(text),
                     );
                     state.dirty = true;
-                    render_if_dirty(state);
                 }
             }
             zwp_text_input_v3::Event::PreeditString {
@@ -240,7 +239,6 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 for ev in &batch.events {
                     handle_ime_event(state, ev);
                 }
-                render_if_dirty(state);
             }
             _ => {}
         }

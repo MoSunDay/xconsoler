@@ -1,25 +1,28 @@
 //! Pure-Rust monospace + CJK font stack over `fontdb` + `ab_glyph` +
 //! `ab_glyph_rasterizer` (zero fontconfig / Cairo / Pango / FFI).
 //!
-//! Provides bounded glyph bitmap caching, pixel-accurate measurement,
-//! pixel-accurate ellipsis eliding, and click-to-caret index mapping.
+//! Shares deduplicated font buffers across `Mono` and `Ui` roles, selects a
+//! single best Regular/SC face per `.ttc` collection, separates lightweight
+//! advance-width caching from glyph bitmap rasterization, and provides
+//! single-pass ellipsis eliding and click-to-caret index mapping.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ab_glyph::{
     point, Font as _, FontRef, GlyphId, Outline, OutlineCurve, PxScaleFactor, ScaleFont as _,
 };
 use ab_glyph_rasterizer::Rasterizer;
-use fontdb::{Database, Source};
+use fontdb::{Database, Source, Stretch, Style};
 
 pub use crate::font_discover::{discover_font_paths, system_font_dirs};
 use crate::scene::FontRole;
 
-/// Bounded per-stack glyph bitmap cache capacity (clears on overflow so RSS stays bounded).
-const MAX_CACHED_GLYPHS: usize = 2048;
+/// Bounded per-stack glyph bitmap cache capacity (retains ASCII on overflow).
+const MAX_CACHED_GLYPHS: usize = 4096;
+const MAX_CACHED_ADVANCES: usize = 8192;
 
 struct LoadedFace {
     // Drop order: `font` borrows `_data`, so `font` must be declared first.
@@ -52,13 +55,13 @@ struct GlyphCacheKey {
 }
 
 #[derive(Debug, Clone)]
-struct CachedGlyph {
-    dx: i32,
-    dy: i32,
-    w: u32,
-    h: u32,
-    advance: f32,
-    coverage: Arc<[u8]>,
+pub(crate) struct CachedGlyph {
+    pub dx: i32,
+    pub dy: i32,
+    pub w: u32,
+    pub h: u32,
+    pub advance: f32,
+    pub coverage: Arc<[u8]>,
 }
 
 /// One rasterized glyph positioned relative to the line box top-left.
@@ -80,10 +83,11 @@ pub struct ShapedLine {
     pub glyphs: Vec<PositionedGlyph>,
 }
 
-/// Pure-Rust font fallback stack with bounded glyph raster cache.
+/// Pure-Rust font fallback stack with split advance + bitmap caches.
 pub struct CuiFontStack {
     mono_faces: Vec<LoadedFace>,
     ui_faces: Vec<LoadedFace>,
+    advances: RefCell<HashMap<GlyphCacheKey, f32>>,
     cache: RefCell<HashMap<GlyphCacheKey, CachedGlyph>>,
 }
 
@@ -91,27 +95,37 @@ pub struct CuiFontStack {
 pub fn load_system_fonts() -> CuiFontStack {
     let dirs = system_font_dirs();
     let (mono, ui) = discover_font_paths(&dirs);
-    let mono_refs: Vec<&Path> = mono.iter().map(std::path::PathBuf::as_path).collect();
-    let ui_refs: Vec<&Path> = ui.iter().map(std::path::PathBuf::as_path).collect();
+    let mono_refs: Vec<&Path> = mono.iter().map(PathBuf::as_path).collect();
+    let ui_refs: Vec<&Path> = ui.iter().map(PathBuf::as_path).collect();
     from_font_paths(&mono_refs, &ui_refs)
 }
 
-/// Build a [`CuiFontStack`] from explicit font paths (e.g. from `linuxrui` config).
+/// Build a [`CuiFontStack`] from explicit font paths, sharing one backing
+/// `Arc<Vec<u8>>` per unique path across both `Mono` and `Ui` roles.
 pub fn from_font_paths(mono_paths: &[&Path], ui_paths: &[&Path]) -> CuiFontStack {
-    let mono_faces = load_faces(mono_paths);
+    let mut file_cache: HashMap<PathBuf, (Arc<Vec<u8>>, Vec<u32>)> = HashMap::new();
+    let mono_faces = load_faces_dedup(mono_paths, &mut file_cache);
     let ui_faces = if ui_paths.is_empty() {
-        load_faces(mono_paths)
+        load_faces_dedup(mono_paths, &mut file_cache)
     } else {
-        load_faces(ui_paths)
+        load_faces_dedup(ui_paths, &mut file_cache)
     };
     CuiFontStack {
         mono_faces,
         ui_faces,
+        advances: RefCell::new(HashMap::new()),
         cache: RefCell::new(HashMap::new()),
     }
 }
 
-/// Measure total horizontal pixel advance of `text` at `px` pixels.
+/// Fast vertical line height in pixels for `(px, role)` without glyph shaping.
+pub fn line_height(stack: &CuiFontStack, px: u32, role: FontRole) -> u32 {
+    let (ascent, descent) = line_metrics(faces_for(stack, role), px.max(1));
+    (ascent + descent).max(1) as u32
+}
+
+/// Measure total horizontal pixel advance of `text` at `px` pixels without
+/// rasterizing any glyph bitmaps.
 pub fn measure_text(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -> u32 {
     if text.is_empty() {
         return 0;
@@ -119,7 +133,7 @@ pub fn measure_text(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -
     let px = px.max(1);
     let mut pen = 0.0_f32;
     for ch in text.chars() {
-        pen += lookup_glyph(stack, role, ch, px).advance;
+        pen += lookup_advance(stack, role, ch, px);
     }
     pen.round().max(0.0) as u32
 }
@@ -131,7 +145,7 @@ pub fn shape_line(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -> 
     }
     let px = px.max(1);
     let (ascent_px, descent_px) = line_metrics(faces_for(stack, role), px);
-    let mut glyphs = Vec::new();
+    let mut glyphs = Vec::with_capacity(text.len());
     let mut pen_x = 0.0_f32;
     for ch in text.chars() {
         let g = lookup_glyph(stack, role, ch, px);
@@ -154,7 +168,31 @@ pub fn shape_line(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -> 
     }
 }
 
-/// Truncate `text` to fit within `max_px` pixels, appending `…` when cut.
+/// Zero-allocation glyph callback used by `raster.rs` to draw text runs directly.
+pub(crate) fn for_each_raster_glyph(
+    stack: &CuiFontStack,
+    text: &str,
+    px: u32,
+    role: FontRole,
+    mut f: impl FnMut(i32, i32, &CachedGlyph),
+) {
+    if text.is_empty() {
+        return;
+    }
+    let px = px.max(1);
+    let (ascent_px, _) = line_metrics(faces_for(stack, role), px);
+    let mut pen_x = 0.0_f32;
+    for ch in text.chars() {
+        let g = lookup_glyph(stack, role, ch, px);
+        if g.w > 0 && g.h > 0 {
+            f(pen_x.round() as i32 + g.dx, ascent_px + g.dy, &g);
+        }
+        pen_x += g.advance;
+    }
+}
+
+/// Single-pass truncation to fit within `max_px` pixels, appending `…` when cut
+/// (stops immediately upon exceeding `max_px`, never measuring discarded tails).
 pub fn elide_to_px(
     stack: &CuiFontStack,
     text: &str,
@@ -165,23 +203,31 @@ pub fn elide_to_px(
     if max_px == 0 || text.is_empty() {
         return String::new();
     }
-    if measure_text(stack, text, px, role) <= max_px {
-        return text.to_string();
-    }
     let px = px.max(1);
-    let ell_w = lookup_glyph(stack, role, '…', px).advance;
-    let budget = (max_px as f32 - ell_w).max(0.0);
-    let mut out = String::new();
+    let limit = max_px as f32;
+    let ell_w = lookup_advance(stack, role, '…', px);
+    let budget = (limit - ell_w).max(0.0);
+
     let mut used = 0.0_f32;
-    for ch in text.chars() {
-        let adv = lookup_glyph(stack, role, ch, px).advance;
-        if used + adv > budget {
+    let mut cut_byte = 0usize;
+    let mut overflowed = false;
+    for (byte_idx, ch) in text.char_indices() {
+        let adv = lookup_advance(stack, role, ch, px);
+        if used + adv <= budget {
+            cut_byte = byte_idx + ch.len_utf8();
+        }
+        used += adv;
+        if used.round() > limit {
+            overflowed = true;
             break;
         }
-        out.push(ch);
-        used += adv;
     }
-    if ell_w <= max_px as f32 {
+    if !overflowed {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(cut_byte + 3);
+    out.push_str(&text[..cut_byte]);
+    if ell_w <= limit {
         out.push('…');
     }
     out
@@ -202,7 +248,7 @@ pub fn x_to_char_index(
     let px = px.max(1);
     let mut pen = 0.0_f32;
     for (idx, ch) in text.chars().enumerate() {
-        let adv = lookup_glyph(stack, role, ch, px).advance;
+        let adv = lookup_advance(stack, role, ch, px);
         if rel_x < pen + adv * 0.5 {
             return idx;
         }
@@ -232,6 +278,35 @@ fn line_metrics(faces: &[LoadedFace], px: u32) -> (i32, i32) {
     }
 }
 
+fn lookup_advance(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> f32 {
+    let key = GlyphCacheKey {
+        role_ui: matches!(role, FontRole::Ui),
+        ch,
+        px,
+    };
+    if let Some(&adv) = stack.advances.borrow().get(&key) {
+        return adv;
+    }
+    let faces = faces_for(stack, role);
+    let px_f = px as f32;
+    let adv = faces
+        .iter()
+        .find_map(|face| {
+            let id = face.font.glyph_id(ch);
+            (id.0 != 0).then(|| face.font.as_scaled(em_to_ab_scale(&face.font, px_f)).h_advance(id))
+        })
+        .unwrap_or_else(|| {
+            let w = (px_f * 0.65).round().max(4.0);
+            w + 2.0
+        });
+    let mut cache = stack.advances.borrow_mut();
+    if cache.len() >= MAX_CACHED_ADVANCES {
+        cache.retain(|k, _| k.ch.is_ascii());
+    }
+    cache.insert(key, adv);
+    adv
+}
+
 fn lookup_glyph(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> CachedGlyph {
     let key = GlyphCacheKey {
         role_ui: matches!(role, FontRole::Ui),
@@ -244,9 +319,11 @@ fn lookup_glyph(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> Cach
     let built = rasterize_char(faces_for(stack, role), ch, px);
     let mut cache = stack.cache.borrow_mut();
     if cache.len() >= MAX_CACHED_GLYPHS {
-        cache.clear();
+        cache.retain(|k, _| k.ch.is_ascii());
     }
     cache.insert(key, built.clone());
+    drop(cache);
+    stack.advances.borrow_mut().insert(key, built.advance);
     built
 }
 
@@ -350,30 +427,59 @@ fn tofu_cached(px: u32) -> CachedGlyph {
     }
 }
 
-fn load_faces(paths: &[&Path]) -> Vec<LoadedFace> {
+fn load_faces_dedup(
+    paths: &[&Path],
+    file_cache: &mut HashMap<PathBuf, (Arc<Vec<u8>>, Vec<u32>)>,
+) -> Vec<LoadedFace> {
     let mut faces = Vec::new();
+    let mut seen_in_role: Vec<PathBuf> = Vec::new();
     for path in paths {
-        let Ok(bytes) = std::fs::read(path) else {
+        let key = path.to_path_buf();
+        if seen_in_role.contains(&key) {
             continue;
+        }
+        seen_in_role.push(key.clone());
+
+        let entry = if let Some(cached) = file_cache.get(&key) {
+            cached
+        } else {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let data = Arc::new(bytes);
+            let indices = select_best_face_indices(&data);
+            file_cache.entry(key.clone()).or_insert((data, indices))
         };
-        let data = Arc::new(bytes);
-        let mut db = Database::new();
-        db.load_font_source(Source::Binary(data.clone()));
-        let mut order: Vec<(u8, u32)> = db
-            .faces()
-            .map(|f| {
-                let is_sc = f.families.iter().any(|(fam, _)| {
-                    fam.ends_with(" SC") || fam.contains(" SC ") || fam.contains("CJK SC")
-                });
-                (u8::from(!is_sc), f.index)
-            })
-            .collect();
-        order.sort_by_key(|&(prio, idx)| (prio, idx));
-        for (_, idx) in order {
-            if let Some(loaded) = load_face(data.clone(), idx) {
+        for &idx in &entry.1 {
+            if let Some(loaded) = load_face(Arc::clone(&entry.0), idx) {
                 faces.push(loaded);
             }
         }
     }
     faces
+}
+
+/// Select the single best Regular/SC face index from a `.ttf`/`.otf`/`.ttc`
+/// binary so multi-face CJK collections (e.g. NotoSansCJK 10 faces / PingFang
+/// 18 faces) don't bloat face-fallback scans or RSS.
+fn select_best_face_indices(data: &Arc<Vec<u8>>) -> Vec<u32> {
+    let mut db = Database::new();
+    db.load_font_source(Source::Binary(data.clone()));
+    let mut order: Vec<(u8, u16, u8, u8, u32)> = db
+        .faces()
+        .map(|f| {
+            let is_sc = f.families.iter().any(|(fam, _)| {
+                fam.ends_with(" SC") || fam.contains(" SC ") || fam.contains("CJK SC")
+            });
+            let weight_dist = f.weight.0.abs_diff(400);
+            let style_pen = u8::from(f.style != Style::Normal);
+            let stretch_pen = u8::from(f.stretch != Stretch::Normal);
+            (u8::from(!is_sc), weight_dist, style_pen, stretch_pen, f.index)
+        })
+        .collect();
+    if order.is_empty() {
+        return vec![0];
+    }
+    order.sort_unstable();
+    vec![order[0].4]
 }

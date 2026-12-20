@@ -22,7 +22,7 @@ use smithay_client_toolkit::shm::Shm;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::Connection;
 
-use xconsoler_core::hooks::{self, PlatformHooks};
+use xconsoler_core::hooks::{self, AppCandidateMeta, PlatformHooks};
 use xconsoler_core::platform::{self, Platform};
 use xconsoler_core::settings;
 use xconsoler_core::state::{self, Mode};
@@ -117,7 +117,10 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
 
     let store = storage::load(&config.store_path);
     let mut app = state::new(store, true);
-    state::refresh_apps(&mut app, &config.hooks);
+    let has_scripted_inject = !key_steps.is_empty() || !text_steps.is_empty();
+    if has_scripted_inject {
+        state::refresh_apps(&mut app, &config.hooks);
+    }
     if config.initial_settings {
         app.mode = Mode::Settings(Box::new(settings::new_for(config.platform)));
     }
@@ -162,6 +165,15 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
     let loop_handle = event_loop.handle();
 
     let (exec_tx, exec_rx) = channel::channel();
+    let (paste_tx, paste_rx) = channel::channel::<String>();
+    let (apps_tx, apps_rx) = channel::channel::<Vec<AppCandidateMeta>>();
+    if !has_scripted_inject {
+        let list_apps = config.hooks.list_apps.clone();
+        std::thread::spawn(move || {
+            let apps = list_apps();
+            let _ = apps_tx.send(apps);
+        });
+    }
     let mut state = WaylandState {
         conn: conn.clone(),
         registry,
@@ -203,7 +215,9 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         loop_handle: loop_handle.clone(),
         repeat_timer: None,
         exec_tx,
+        paste_tx,
         exec_in_flight: false,
+        paste_in_flight: false,
         dirty: true,
         first_frame: false,
         quit_code: None,
@@ -223,7 +237,6 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
             for req in reqs {
                 handle_ipc_request(st, req);
             }
-            render_if_dirty(st);
         })?;
     }
 
@@ -235,19 +248,37 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
                 st.dirty = true;
                 if st.app.quit {
                     request_quit(st, 0);
-                } else {
-                    render_if_dirty(st);
                 }
             }
         })
         .map_err(|e| format!("insert exec channel: {e}"))?;
+
+    loop_handle
+        .insert_source(paste_rx, |ev, _, st| {
+            if let ChannelEvent::Msg(text) = ev {
+                st.paste_in_flight = false;
+                if !text.is_empty() {
+                    crate::runner_state::handle_paste_ready(st, &text);
+                }
+            }
+        })
+        .map_err(|e| format!("insert paste channel: {e}"))?;
+
+    loop_handle
+        .insert_source(apps_rx, |ev, _, st| {
+            if let ChannelEvent::Msg(apps) = ev {
+                if !apps.is_empty() {
+                    handle_host_signal(st, HostSignal::UpdateApps(apps));
+                }
+            }
+        })
+        .map_err(|e| format!("insert apps channel: {e}"))?;
 
     if let Some(host_rx) = config.host_rx {
         loop_handle
             .insert_source(host_rx, |ev, _, st| {
                 if let ChannelEvent::Msg(sig) = ev {
                     handle_host_signal(st, sig);
-                    render_if_dirty(st);
                 }
             })
             .map_err(|e| format!("insert host channel: {e}"))?;

@@ -6,7 +6,7 @@ use xconsoler_core::commands;
 use xconsoler_core::exec;
 use xconsoler_core::matcher::Candidate;
 use xconsoler_core::matcher_app;
-use xconsoler_core::state::{self, App};
+use xconsoler_core::state::App;
 
 use crate::scene::HitTarget;
 use crate::theme::{CuiTheme, Rgba};
@@ -20,8 +20,13 @@ pub(crate) struct RowView {
     pub target: HitTarget,
 }
 
-/// Build `(section_title, rows, selected_index, highlight_query)` from `app`.
-pub(crate) fn collect_rows(app: &App, theme: &CuiTheme) -> (String, Vec<RowView>, usize, String) {
+/// Build `(section_title, rows, selected_index, highlight_query)` from `app`
+/// reusing precomputed `cands`.
+pub(crate) fn collect_rows_with_candidates(
+    app: &App,
+    cands: &[Candidate],
+    theme: &CuiTheme,
+) -> (String, Vec<RowView>, usize, String) {
     let p = theme.palette;
     if let Some(sel) = app.palette {
         let items = commands::palette_items(&app.input);
@@ -46,10 +51,9 @@ pub(crate) fn collect_rows(app: &App, theme: &CuiTheme) -> (String, Vec<RowView>
         return (format!("commands · {total}"), rows, selected, query);
     }
 
-    let cands = state::candidates(app);
     let total = cands.len();
     let selected = if app.cursor < total { app.cursor } else { 0 };
-    let title = format_candidate_title(app, &cands);
+    let title = format_candidate_title(app, cands);
     let query = highlight_token(app);
     let rows = cands
         .iter()

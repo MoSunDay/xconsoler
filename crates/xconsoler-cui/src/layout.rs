@@ -79,15 +79,25 @@ pub fn compute_bar_metrics(
     max_h: u32,
     theme: &CuiTheme,
 ) -> BarMetrics {
-    let t = theme.typo;
-    let logical_w = clamp_width(t.default_width, max_w);
-    let inner_w = logical_w.saturating_sub(t.pad_x * 2);
-
     let total_rows = if app.palette.is_some() {
         commands::palette_items(&app.input).len()
     } else {
         state::candidates(app).len()
     };
+    compute_bar_metrics_for_rows(total_rows, max_w, max_h, theme)
+}
+
+/// Compute bar layout geometry when `total_rows` has already been computed by
+/// the caller (avoids re-running candidate ranking inside `build_scene`).
+pub(crate) fn compute_bar_metrics_for_rows(
+    total_rows: usize,
+    max_w: u32,
+    max_h: u32,
+    theme: &CuiTheme,
+) -> BarMetrics {
+    let t = theme.typo;
+    let logical_w = clamp_width(t.default_width, max_w);
+    let inner_w = logical_w.saturating_sub(t.pad_x * 2);
 
     let fixed_h = t.pad_y * 2 + t.prompt_h + t.status_h;
     let avail_list_h = max_h.saturating_sub(fixed_h);

@@ -25,7 +25,7 @@ use xconsoler_core::platform::Platform;
 use xconsoler_core::state::App;
 use xconsoler_cui::{
     apply_focus_change, apply_ipc_intent, apply_key_press, apply_paste as cui_apply_paste,
-    build_scene, measure_window_size, CuiFontStack, CuiScene, CuiTheme, CuiViewState,
+    build_scene, CuiFontStack, CuiScene, CuiTheme, CuiViewState,
 };
 
 use crate::activation::ActivationDriver;
@@ -94,7 +94,9 @@ pub struct WaylandState {
     pub loop_handle: LoopHandle<'static, WaylandState>,
     pub repeat_timer: Option<(u32, RegistrationToken)>,
     pub exec_tx: Sender<ExecFinished>,
+    pub paste_tx: Sender<String>,
     pub exec_in_flight: bool,
+    pub paste_in_flight: bool,
     pub dirty: bool,
     pub first_frame: bool,
     pub quit_code: Option<i32>,
@@ -113,15 +115,7 @@ pub fn render_if_dirty(st: &mut WaylandState) {
     if !st.dirty || !st.popup.configured || st.quit_code.is_some() {
         return;
     }
-    let (w, h) = measure_window_size(
-        &st.app,
-        &st.view.ime,
-        st.view.logical_max_w,
-        st.view.logical_max_h,
-        &st.theme,
-    );
     st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.theme);
-    debug_assert_eq!((st.scene.logical_w, st.scene.logical_h), (w, h));
     wl_ime::sync_cursor_rect(&mut st.ime_driver, st.scene.caret_rect);
 
     match surface::present_scene(
@@ -148,26 +142,36 @@ pub fn render_if_dirty(st: &mut WaylandState) {
     }
 }
 
-/// Apply one translated [`KeyboardAction`] without blocking the event loop.
+/// Apply one translated [`KeyboardAction`] without blocking the event loop
+/// (clipboard reads run off-thread so slow clipboard owners never stall UI).
 pub fn handle_keyboard_action(st: &mut WaylandState, act: KeyboardAction) {
     if st.quit_code.is_some() {
         return;
     }
     match act {
         KeyboardAction::Paste => {
-            if let Ok(text) = clipboard::read_text() {
-                if !text.is_empty() {
-                    apply_paste(st, &text);
-                    st.dirty = true;
-                }
+            if st.paste_in_flight {
+                return;
             }
+            st.paste_in_flight = true;
+            let tx = st.paste_tx.clone();
+            std::thread::spawn(move || {
+                let text = clipboard::read_text().unwrap_or_default();
+                let _ = tx.send(text);
+            });
         }
         KeyboardAction::Key(kp) => handle_key_press(st, kp),
     }
 }
 
-fn apply_paste(st: &mut WaylandState, text: &str) {
-    let _ = cui_apply_paste(&mut st.app, text, st.platform, &st.store_path, &st.hooks);
+/// Apply pasted clipboard text delivered asynchronously by the worker thread.
+pub fn handle_paste_ready(st: &mut WaylandState, text: &str) {
+    if st.quit_code.is_some() || text.is_empty() {
+        return;
+    }
+    if cui_apply_paste(&mut st.app, text, st.platform, &st.store_path, &st.hooks) {
+        st.dirty = true;
+    }
 }
 
 fn handle_key_press(st: &mut WaylandState, kp: KeyPress) {

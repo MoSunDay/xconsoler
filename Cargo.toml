@@ -46,3 +46,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep software pixel rasterizer & blitter hot loops auto-vectorized at O3.
+[profile.release.package.xconsoler-cui]
+opt-level = 3
+
+[profile.release.package.xconsoler-desktop]
+opt-level = 3

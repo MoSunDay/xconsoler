@@ -73,8 +73,9 @@ impl ApplicationHandler<DesktopEvent> for HostState {
         };
         self.surface = Some(surface);
         self.window = Some(win);
+        self.last_requested_logical = (iw, ih);
         self.dirty = true;
-        sync_window_geometry_and_paint(self);
+        request_redraw_if_dirty(self);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopEvent) {
@@ -116,6 +117,26 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     return;
                 }
             }
+            DesktopEvent::AppsLoaded(apps) => {
+                if !apps.is_empty() {
+                    xconsoler_core::state::set_apps(&mut self.app, apps);
+                    self.dirty = true;
+                }
+            }
+            DesktopEvent::PasteReady(text) => {
+                self.paste_in_flight = false;
+                if !text.is_empty()
+                    && apply_paste(
+                        &mut self.app,
+                        &text,
+                        self.cfg.platform,
+                        &self.cfg.store_path,
+                        &self.cfg.hooks,
+                    )
+                {
+                    self.dirty = true;
+                }
+            }
         }
         request_redraw_if_dirty(self);
     }
@@ -136,7 +157,12 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 self.dirty = true;
                 request_redraw_if_dirty(self);
             }
-            WindowEvent::Resized(PhysicalSize { .. }) | WindowEvent::RedrawRequested => {
+            WindowEvent::Resized(PhysicalSize { .. }) => {
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
                 sync_window_geometry_and_paint(self);
             }
             WindowEvent::ModifiersChanged(mods) => {
@@ -188,16 +214,13 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 ) {
                     match act {
                         DesktopKeyAction::Paste => {
-                            if let Ok(text) = clipboard::read_text() {
-                                if apply_paste(
-                                    &mut self.app,
-                                    &text,
-                                    self.cfg.platform,
-                                    &self.cfg.store_path,
-                                    &self.cfg.hooks,
-                                ) {
-                                    self.dirty = true;
-                                }
+                            if !self.paste_in_flight {
+                                self.paste_in_flight = true;
+                                let proxy = self.proxy.clone();
+                                std::thread::spawn(move || {
+                                    let text = clipboard::read_text().unwrap_or_default();
+                                    let _ = proxy.send_event(DesktopEvent::PasteReady(text));
+                                });
                             }
                         }
                         DesktopKeyAction::Key(kp) => {

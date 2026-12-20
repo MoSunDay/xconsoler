@@ -32,9 +32,7 @@ pub(crate) fn center_text_y(
     size_px: u32,
     role: FontRole,
 ) -> (i32, u32) {
-    let line_h = font::shape_line(fonts, "Ag", size_px, role)
-        .height_px
-        .max(size_px);
+    let line_h = font::line_height(fonts, size_px, role).max(size_px);
     let y = rect.y + ((rect.h as i32 - line_h as i32) / 2).max(0);
     (y, line_h)
 }

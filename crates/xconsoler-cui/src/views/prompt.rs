@@ -30,6 +30,15 @@ pub enum PromptMode {
 
 /// Detect the live semantic mode for the current input and IME state.
 pub fn detect_prompt_mode(app: &App, ime_state: &ImeState) -> PromptMode {
+    let selected = state::selected(app);
+    detect_prompt_mode_with_selected(app, ime_state, selected.as_ref())
+}
+
+fn detect_prompt_mode_with_selected(
+    app: &App,
+    ime_state: &ImeState,
+    selected: Option<&Candidate>,
+) -> PromptMode {
     if ime::is_composing(ime_state) {
         return PromptMode::Ime;
     }
@@ -51,7 +60,7 @@ pub fn detect_prompt_mode(app: &App, ime_state: &ImeState) -> PromptMode {
                 return PromptMode::App;
             }
         }
-        if matches!(state::selected(app), Some(Candidate::App { .. })) {
+        if matches!(selected, Some(Candidate::App { .. })) {
             return PromptMode::App;
         }
     }
@@ -74,6 +83,24 @@ fn mode_spec(mode: PromptMode, theme: &CuiTheme) -> (&'static str, Rgba) {
 pub fn paint_prompt(
     scene: &mut CuiScene,
     app: &App,
+    view: &CuiViewState,
+    metrics: &BarMetrics,
+    fonts: &CuiFontStack,
+    theme: &CuiTheme,
+) {
+    let cands = if app.palette.is_none() {
+        state::candidates(app)
+    } else {
+        Vec::new()
+    };
+    paint_prompt_with_candidates(scene, app, &cands, view, metrics, fonts, theme);
+}
+
+/// Paint the top CUI prompt bar reusing precomputed `cands` for this frame.
+pub(crate) fn paint_prompt_with_candidates(
+    scene: &mut CuiScene,
+    app: &App,
+    cands: &[Candidate],
     view: &CuiViewState,
     metrics: &BarMetrics,
     fonts: &CuiFontStack,
@@ -111,7 +138,11 @@ pub fn paint_prompt(
     );
     left_x += font::measure_text(fonts, "❯", t.font_size_px, FontRole::Mono) as i32 + 8;
 
-    let (badge_label, badge_color) = mode_spec(detect_prompt_mode(app, &view.ime), theme);
+    let sel_idx = if app.cursor < cands.len() { app.cursor } else { 0 };
+    let (badge_label, badge_color) = mode_spec(
+        detect_prompt_mode_with_selected(app, &view.ime, cands.get(sel_idx)),
+        theme,
+    );
     let badge_rect = paint_mode_badge(
         scene,
         left_x,
@@ -168,7 +199,9 @@ pub fn paint_prompt(
         w: (right_x - left_x).max(0) as u32,
         h: rect.h.saturating_sub(4),
     };
-    let text_x = paint_input_text(scene, app, view, field, body_y, body_h, fonts, theme);
+    let text_x = paint_input_text(
+        scene, app, cands, view, field, body_y, body_h, fonts, theme,
+    );
 
     scene.hits.push(HitZone {
         rect: field,
@@ -266,6 +299,7 @@ fn paint_action_tag(
 fn paint_input_text(
     scene: &mut CuiScene,
     app: &App,
+    cands: &[Candidate],
     view: &CuiViewState,
     field: Rect,
     body_y: i32,
@@ -280,7 +314,9 @@ fn paint_input_text(
     let after: String = app.input.chars().skip(caret_idx).collect();
     let preedit = view.ime.preedit.as_str();
     let composing = !preedit.is_empty();
-    let ghost = (!composing).then(|| state::ghost_completion(app)).flatten();
+    let ghost = (!composing)
+        .then(|| matcher_app::ghost_completion(app, cands))
+        .flatten();
 
     let before_px = font::measure_text(fonts, &before, sz, FontRole::Mono);
     let preedit_px = font::measure_text(fonts, preedit, sz, FontRole::Mono);

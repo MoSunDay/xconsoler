@@ -28,17 +28,15 @@ const UI_TIERS: [&str; 9] = [
     "LiberationSans",
 ];
 
-const CJK_SYMBOL_TIERS: [&str; 9] = [
+const CJK_TIERS: [&str; 5] = [
     "PingFang",
     "HiraginoSansGB",
-    "HiraginoSans",
     "STHeiti",
     "NotoSansCJK",
-    "AppleSymbols",
-    "DejaVuSans",
-    "DejaVuSansMono",
     "DroidSansFallback",
 ];
+
+const SYMBOL_TIERS: [&str; 3] = ["AppleSymbols", "DejaVuSans", "DejaVuSansMono"];
 
 const WEIGHT_PENALTIES: [&str; 9] = [
     "Bold",
@@ -81,28 +79,43 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Scan `dirs` and pick regular monospace, UI, and CJK/symbol fallback fonts.
+/// Scan `dirs` and pick a minimal, high-coverage set of fonts: at most
+/// 1 primary font + 1 CJK fallback + 1 symbol fallback per role, keeping
+/// cold-start file I/O and resident memory minimal.
 pub fn discover_font_paths(dirs: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut all_files = Vec::new();
     for dir in dirs {
         walk_fonts(dir, 0, &mut all_files);
     }
-    let mut mono = pick_by_tiers(&all_files, &MONO_TIERS);
-    for fallback in pick_by_tiers(&all_files, &CJK_SYMBOL_TIERS) {
-        if !mono.contains(&fallback) {
-            mono.push(fallback);
-        }
+    let cjk = pick_first_tier(&all_files, &CJK_TIERS);
+    let sym = pick_first_tier(&all_files, &SYMBOL_TIERS);
+
+    let mut mono = Vec::with_capacity(3);
+    if let Some(p) = pick_first_tier(&all_files, &MONO_TIERS) {
+        mono.push(p);
     }
-    let mut ui = pick_by_tiers(&all_files, &UI_TIERS);
-    for fallback in pick_by_tiers(&all_files, &CJK_SYMBOL_TIERS) {
-        if !ui.contains(&fallback) {
-            ui.push(fallback);
-        }
+    push_unique(&mut mono, cjk.as_ref());
+    push_unique(&mut mono, sym.as_ref());
+
+    let mut ui = Vec::with_capacity(3);
+    if let Some(p) = pick_first_tier(&all_files, &UI_TIERS) {
+        ui.push(p);
     }
+    push_unique(&mut ui, cjk.as_ref());
+    push_unique(&mut ui, sym.as_ref());
+
     if ui.is_empty() {
         ui = mono.clone();
     }
     (mono, ui)
+}
+
+fn push_unique(dst: &mut Vec<PathBuf>, path: Option<&PathBuf>) {
+    if let Some(p) = path {
+        if !dst.contains(p) {
+            dst.push(p.clone());
+        }
+    }
 }
 
 fn walk_fonts(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
@@ -126,33 +139,33 @@ fn walk_fonts(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn pick_by_tiers(files: &[PathBuf], tiers: &[&str]) -> Vec<PathBuf> {
-    let mut picked: Vec<PathBuf> = Vec::new();
+fn pick_first_tier(files: &[PathBuf], tiers: &[&str]) -> Option<PathBuf> {
     for tier in tiers {
         let tier_low = tier.to_ascii_lowercase();
-        let mut cands: Vec<(usize, String, PathBuf)> = files
-            .iter()
-            .filter(|f| !picked.contains(*f))
-            .filter_map(|f| {
-                let name = f.file_name()?.to_str()?;
-                let norm: String = name
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                if !norm.contains(&tier_low) {
-                    return None;
-                }
-                let penalty = WEIGHT_PENALTIES.iter().filter(|m| name.contains(*m)).count();
-                Some((penalty, name.to_string(), f.clone()))
-            })
-            .collect();
-        cands.sort();
-        if let Some((_, _, path)) = cands.into_iter().next() {
-            picked.push(path);
+        let mut best: Option<(usize, String, PathBuf)> = None;
+        for f in files {
+            let Some(name) = f.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let norm: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !norm.contains(&tier_low) {
+                continue;
+            }
+            let penalty = WEIGHT_PENALTIES.iter().filter(|m| name.contains(*m)).count();
+            let cand = (penalty, name.to_string(), f.clone());
+            if best.as_ref().is_none_or(|b| cand < *b) {
+                best = Some(cand);
+            }
+        }
+        if let Some((_, _, path)) = best {
+            return Some(path);
         }
     }
-    picked
+    None
 }
 
 #[cfg(test)]
@@ -170,10 +183,13 @@ mod tests {
             "Menlo.ttc",
             "SFNS.ttf",
             "PingFang.ttc",
+            "HiraginoSansGB.ttc",
+            "AppleSymbols.ttf",
         ] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
         let (mono, ui) = discover_font_paths(std::slice::from_ref(&dir));
+        assert_eq!(mono.len(), 3, "capped to 1 primary + 1 CJK + 1 symbol: {mono:?}");
         assert!(mono[0].ends_with("SFMono-Regular.otf"), "{mono:?}");
         assert!(mono.iter().any(|p| p.ends_with("PingFang.ttc")), "{mono:?}");
         assert!(ui[0].ends_with("SFNS.ttf"), "{ui:?}");
