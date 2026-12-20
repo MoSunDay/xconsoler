@@ -3,21 +3,44 @@
 </p>
 
 <p align="center">
-  <em>A long-bar keyboard launcher for your terminal.</em>
+  <em>A zero-widget self-drawn pure-CUI keyboard launcher for Wayland &amp; terminal.</em>
 </p>
 
-A long-bar keyboard launcher for your terminal/tmux. `xconsoler` runs as a
-small TUI that starts **shown** — type an alias, some input, hit Enter — the
-mapped command runs and a run that works is remembered. Press **alt+d** for the
-command palette, **Esc** to hide the bar, **alt+d** again to wake it. Built
-in Rust on [ratatui](https://ratatui.rs) + crossterm.
+`xconsoler` is a fast, pure-Rust keyboard launcher with **two first-class frontends**
+sharing one core and one `store.json` (schema v6):
+
+- **Native Wayland self-drawn pure-CUI overlay** (default when `WAYLAND_DISPLAY`
+  is set): draws every frame directly to `wl_shm` via pure-Rust `fontdb + ab_glyph`
+  + SDF rounded geometry — **zero GTK, Qt, Slint, Cairo, Pango, fontconfig-C, or
+  X11 widget toolkits** (~1.9 MiB release binary, zero idle polling). Includes
+  native `zwp_text_input_v3` Chinese IME composition protection, `xdg-activation-v1`
+  focus tokens, live desktop app search with pinyin initials, click-outside
+  dismissal, and interactive `/settings`.
+- **Terminal TUI fallback** (`--tui`, `--summon`, SSH, or non-Wayland sessions)
+  built on [ratatui](https://ratatui.rs) + crossterm.
+
+It also exposes three clean workspace library crates (`xconsoler-core`,
+`xconsoler-cui`, `xconsoler-wayland`) so Wayland desktop shells (such as
+`linuxrui`'s `m0-xconsoler`) can embed it directly as a Cargo dependency without
+forking code.
 
 ## Build & run
 
 ```sh
-cargo build --release
+cargo build --release                      # ~1.9 MiB binary (Wayland CUI + TUI)
+cargo build --release --no-default-features --features wayland  # Wayland CUI only
+cargo build --release --no-default-features --features tui      # TUI only
 sudo cp target/release/xconsoler /usr/local/bin/
-xconsoler                                  # default store location
+
+# Wayland self-drawn CUI overlay (default when WAYLAND_DISPLAY is set)
+xconsoler --toggle --close-on-focus-loss   # single-instance toggle via xconsoler-<display>.sock
+xconsoler --dismiss                        # dismiss running overlay (never spawns)
+xconsoler --settings                       # open directly into self-drawn /settings
+xconsoler --gui --theme glass-dark         # kanagawa | glass-dark | glass-light
+xconsoler --gui --mode window              # xdg_toplevel window instead of layer-shell overlay
+
+# Terminal TUI & headless CLI (100% legacy-compatible)
+xconsoler --tui                            # force terminal TUI even under Wayland
 xconsoler --store ~/x.json
 xconsoler --summon                         # shell-keybind mode (see SSH section)
 xconsoler --print-bind [--shell zsh]       # emit the shell binding line
@@ -27,6 +50,27 @@ xconsoler --print-pass "medium 16"        # print one password, no TUI
 xconsoler --set-wake-key alt+j             # change + persist the wake key
 xconsoler -h | --help                      # usage
 ```
+
+## Embedding as a Rust Crate
+
+Desktop shells can integrate `xconsoler` directly by depending on the three
+workspace crates with `default-features = false` on `xconsoler-core` (omitting
+the optional `arboard-fallback` X11 clipboard crate on pure-Wayland hosts):
+
+```toml
+[dependencies]
+xconsoler-core = { git = "https://github.com/MoSunDay/xconsoler.git", default-features = false }
+xconsoler-cui = { git = "https://github.com/MoSunDay/xconsoler.git" }
+xconsoler-wayland = { git = "https://github.com/MoSunDay/xconsoler.git" }
+```
+
+Customize application discovery, launching (`launch-core` / `xdg-activation-v1`),
+theme/fonts, and live reload by populating `xconsoler_wayland::RuntimeConfig`
+(`hooks: PlatformHooks`, `theme: CuiTheme`, `fonts: Option<CuiFontStack>`,
+`surface_hooks: SurfaceHooks`, `host_rx: Option<Channel<HostSignal>>`) and
+calling `xconsoler_wayland::run_overlay(cfg)`. See
+[`features/cui-native-renderer.md`](features/cui-native-renderer.md) for the
+full architecture and IPC contract (`xc-ipc-1`).
 
 Or install the tagged release straight from the repo, no checkout needed:
 
