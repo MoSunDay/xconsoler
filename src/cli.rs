@@ -1,6 +1,5 @@
-//! Command-line parsing and the fully headless subcommands (`--set-*`,
-//! `--print-*`). Split out of `main.rs` so the entry point stays within the
-//! size budget: everything here must work without a terminal (SSH one-liners).
+//! Command-line parsing, frontend routing (`--gui` / `--tui` / Wayland auto),
+//! and fully headless subcommands (`--set-*`, `--print-*`).
 
 use std::path::{Path, PathBuf};
 
@@ -14,34 +13,56 @@ use xconsoler::state;
 use xconsoler::storage;
 
 pub const USAGE: &str = "\
-xconsoler — long-bar keyboard launcher (alt+d to wake)
+xconsoler — self-drawn pure-CUI launcher & terminal command bar
 
 USAGE:
     xconsoler [OPTIONS]
 
-OPTIONS:
-    --summon              shell-keybind mode: starts shown, wake key / Esc quits
-    --wake-key <spec>     wake key for this run only (e.g. alt+d, ctrl+g);
-                          also feeds --print-bind; not persisted
-    --set-wake-key <spec> save the wake key to the store, print a reminder to
-                          re-generate the shell binding, then exit (no TUI)
+GUI / WAYLAND OPTIONS:
+    --gui                 force self-drawn pure-CUI Wayland overlay
+    --tui                 force terminal TUI mode
+    --toggle              single-instance toggle (open if closed, dismiss if open)
+    --dismiss             dismiss active overlay if running and exit 0
+    --settings            open directly on the /settings page
+    --mode <overlay|window>
+                          Wayland surface mode (default: overlay)
+    --close-on-focus-loss close overlay when keyboard focus leaves (IME-safe)
+    --theme <kanagawa|glass-dark|glass-light>
+                          CUI color theme preset (default: kanagawa)
+    --app-id <id>         Wayland layer namespace / XDG app_id (default: xconsoler)
+    --inject-keys <spec>  scripted key sequence for automated testing
+    --inject-text <spec>  scripted IME preedit/commit sequence for testing
+    --inject-delay-ms <n> initial delay before scripted injection (default: 80)
+
+LEGACY / TUI / HEADLESS OPTIONS:
+    --summon              shell-keybind TUI mode: starts shown, wake key/Esc quits
+    --wake-key <spec>     wake key for this run only (e.g. alt+d, ctrl+g)
+    --set-wake-key <spec> save wake key to store and exit
     --command-key <spec>  command-palette key for this run only
-                          (default: the wake key); not persisted
     --set-command-key <spec>
-                          save the command-palette key to the store
-                          (default: the wake key), then exit (no TUI)
-    --print-bind          print the shell binding line for the wake key, exit
-    --print-rows          print the desktop bar height in rows for the store,
-                          exit (used by scripts/xc-bar)
-    --print-app <name>    resolve <name> against the installed applications and
-                          print the match (label, source, exec), exit; nothing
-                          is launched and no TUI starts
-    --print-pass <spec>   print one generated password for the `pw` plugin and
-                          exit; spec = [simple|medium|complex] [length]
-                          (default: complex, 32) e.g. --print-pass \"medium 16\"
+                          save command-palette key to store and exit
+    --print-bind          print shell binding line for the wake key, exit
+    --print-rows          print desktop bar height in rows for the store, exit
+    --print-app <name>    resolve installed app and print match, exit
+    --print-pass [spec]   print generated password ([simple|medium|complex] [len])
     --shell <bash|zsh>    shell flavour for --print-bind (default: bash)
     --store <path>        store.json location (default: $HOME/xconsoler/store.json)
     -h, --help            show this help";
+
+/// Target frontend selected after headless flags are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frontend {
+    WaylandGui,
+    Tui,
+}
+
+/// Built-in CUI color theme choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Kanagawa,
+    GlassDark,
+    GlassLight,
+}
 
 /// Parsed command line (plain data).
 #[derive(Debug)]
@@ -57,6 +78,41 @@ pub struct Cli {
     pub print_app: Option<String>,
     pub print_pass: Option<String>,
     pub shell: String,
+    pub gui: bool,
+    pub tui: bool,
+    pub toggle: bool,
+    pub dismiss: bool,
+    pub settings: bool,
+    pub mode: String,
+    pub close_on_focus_loss: bool,
+    pub theme: ThemeChoice,
+    pub app_id: String,
+    pub inject_keys: Option<String>,
+    pub inject_text: Option<String>,
+    pub inject_delay_ms: u64,
+}
+
+/// Pure routing decision between self-drawn Wayland CUI and terminal TUI:
+/// `--tui` wins explicitly; explicit GUI/IPC/inject flags select Wayland GUI;
+/// `--summon` or absent `WAYLAND_DISPLAY` routes to TUI; otherwise Wayland GUI.
+pub fn select_frontend(cli: &Cli, has_wayland: bool) -> Frontend {
+    if cli.tui {
+        return Frontend::Tui;
+    }
+    let wants_gui = cli.gui
+        || cli.toggle
+        || cli.dismiss
+        || cli.settings
+        || cli.inject_keys.is_some()
+        || cli.inject_text.is_some();
+    if wants_gui {
+        return Frontend::WaylandGui;
+    }
+    if cli.summon || !has_wayland {
+        Frontend::Tui
+    } else {
+        Frontend::WaylandGui
+    }
 }
 
 /// Parse argv (skipping argv[0]); `-h/--help` is handled by the caller.
@@ -73,6 +129,18 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         print_app: None,
         print_pass: None,
         shell: "bash".to_string(),
+        gui: false,
+        tui: false,
+        toggle: false,
+        dismiss: false,
+        settings: false,
+        mode: "overlay".to_string(),
+        close_on_focus_loss: false,
+        theme: ThemeChoice::Kanagawa,
+        app_id: "xconsoler".to_string(),
+        inject_keys: None,
+        inject_text: None,
+        inject_delay_ms: 80,
     };
     let mut i = 1;
     while i < args.len() {
@@ -90,11 +158,6 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--print-bind" => cli.print_bind = true,
             "--print-rows" => cli.print_rows = true,
             "--print-app" => cli.print_app = Some(next_value(args, &mut i, "--print-app")?),
-            // The spec is optional end to end: a bare `--print-pass` (the
-            // flag last on the line, or followed by another flag) carries
-            // the empty spec, which is the default complex/32 - same as
-            // `--print-pass ""`. No valid spec starts with `--`, so the
-            // next argv token is never eaten as one.
             "--print-pass" => {
                 let spec = match args.get(i + 1) {
                     Some(spec) if !spec.starts_with("--") => {
@@ -108,15 +171,51 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--shell" => {
                 let shell = next_value(args, &mut i, "--shell")?;
                 if shell != "bash" && shell != "zsh" {
-                    return Err(format!(
-                        "unsupported shell {shell:?} (use \"bash\" or \"zsh\")"
-                    ));
+                    return Err(format!("unsupported shell {shell:?} (use \"bash\" or \"zsh\")"));
                 }
                 cli.shell = shell;
+            }
+            "--gui" => cli.gui = true,
+            "--tui" => cli.tui = true,
+            "--toggle" => cli.toggle = true,
+            "--dismiss" => cli.dismiss = true,
+            "--settings" => cli.settings = true,
+            "--close-on-focus-loss" => cli.close_on_focus_loss = true,
+            "--mode" => {
+                let m = next_value(args, &mut i, "--mode")?;
+                if m != "overlay" && m != "window" {
+                    return Err(format!("unsupported mode {m:?} (use \"overlay\" or \"window\")"));
+                }
+                cli.mode = m;
+            }
+            "--theme" => {
+                let th = next_value(args, &mut i, "--theme")?;
+                cli.theme = match th.as_str() {
+                    "kanagawa" => ThemeChoice::Kanagawa,
+                    "glass-dark" => ThemeChoice::GlassDark,
+                    "glass-light" => ThemeChoice::GlassLight,
+                    _ => {
+                        return Err(format!(
+                            "unsupported theme {th:?} (use \"kanagawa\", \"glass-dark\", or \"glass-light\")"
+                        ))
+                    }
+                };
+            }
+            "--app-id" => cli.app_id = next_value(args, &mut i, "--app-id")?,
+            "--inject-keys" => cli.inject_keys = Some(next_value(args, &mut i, "--inject-keys")?),
+            "--inject-text" => cli.inject_text = Some(next_value(args, &mut i, "--inject-text")?),
+            "--inject-delay-ms" => {
+                let raw = next_value(args, &mut i, "--inject-delay-ms")?;
+                cli.inject_delay_ms = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --inject-delay-ms value {raw:?}"))?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
+    }
+    if cli.gui && cli.tui {
+        return Err("--gui and --tui cannot be combined".to_string());
     }
     Ok(cli)
 }
@@ -129,8 +228,6 @@ pub fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, 
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-/// `--set-wake-key`: validate, persist, print confirmation + a reminder to
-/// re-generate the binding. Fully headless; always exits.
 pub fn run_set_wake_key(path: &Path, spec: &str) -> ! {
     let mut store = storage::load(path);
     if let Err(e) = storage::set_wake_key(&mut store, spec) {
@@ -147,8 +244,6 @@ pub fn run_set_wake_key(path: &Path, spec: &str) -> ! {
     std::process::exit(0);
 }
 
-/// `--set-command-key`: validate, persist, print confirmation. Fully
-/// headless; always exits.
 pub fn run_set_command_key(path: &Path, spec: &str) -> ! {
     let mut store = storage::load(path);
     if let Err(e) = storage::set_command_key(&mut store, spec) {
@@ -169,25 +264,13 @@ pub fn run_set_command_key(path: &Path, spec: &str) -> ! {
     std::process::exit(0);
 }
 
-/// `--print-rows`: desktop bar height for the stored history, one integer.
-///
-/// Same rule as [`fit::desired_rows`] on the opening frame: one row per
-/// recent entry the empty bar lists ([`state::bar_rows`]), so the launch
-/// geometry is the height the bar first wants. Fully headless; always
-/// exits.
 pub fn run_print_rows(path: &Path) -> ! {
     let store = storage::load(path);
-    // The empty bar's row count - the same list `fit::desired_rows` measures
-    // at runtime (deduplicated by resolved value, capped at RECENT_LIMIT) -
-    // so xc-bar sizes exactly what the bar will draw.
     let rows = matcher::ranked_candidates(&store, &store.aliases, "", state::RECENT_LIMIT).len();
     println!("{}", state::bar_rows(rows));
     std::process::exit(0);
 }
 
-/// `--print-app`: resolve a name against the installed applications and print
-/// the match (nothing is launched). Read-only and headless; an empty,
-/// unmatched or ambiguous name exits 2 so scripts can branch.
 pub fn run_print_app(name: &str) -> ! {
     let name = name.trim();
     if name.is_empty() {
@@ -216,9 +299,6 @@ pub fn run_print_app(name: &str) -> ! {
     }
 }
 
-/// `--print-pass`: generate one password for the `pw` plugin's spec and
-/// print it (nothing is copied, no store is read, no TUI starts). A bad
-/// spec exits 2 with the usage hint so scripts can branch.
 pub fn run_print_pass(spec: &str) -> ! {
     let req = match xconsoler::plugins::pw::parse(spec) {
         Ok(req) => req,
@@ -239,8 +319,6 @@ pub fn run_print_pass(spec: &str) -> ! {
     }
 }
 
-/// `--print-bind`: key = `--wake-key` override, else the stored config.
-/// Fully headless; always exits.
 pub fn run_print_bind(cli: &Cli) -> ! {
     let store = storage::load(&cli.store);
     let spec = cli.wake_key.as_deref().unwrap_or(&store.config.wake_key);
@@ -263,9 +341,6 @@ pub fn run_print_bind(cli: &Cli) -> ! {
     }
 }
 
-/// Shell binding text for a wake key (`bash` / `zsh`), newline-terminated.
-/// The `\ed` / `\C-g` sequences are the literal readline spellings produced
-/// by [`keyspec::readline_seq`].
 pub fn build_bind_lines(shell: &str, spec: &KeySpec) -> Result<String, String> {
     let seq = keyspec::readline_seq(spec);
     match shell {
@@ -282,159 +357,4 @@ pub fn build_bind_lines(shell: &str, spec: &KeySpec) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        std::iter::once("xconsoler".to_string())
-            .chain(list.iter().map(|s| s.to_string()))
-            .collect()
-    }
-    #[test]
-    fn bash_bind_line_for_alt_d() {
-        let k = keyspec::parse("alt+d").unwrap();
-        assert_eq!(
-            build_bind_lines("bash", &k).unwrap(),
-            "bind -x '\"\\ed\": \"xconsoler --summon\"' 2>/dev/null || true\n"
-        );
-    }
-
-    #[test]
-    fn bash_bind_line_for_ctrl_g() {
-        let k = keyspec::parse("ctrl+g").unwrap();
-        assert_eq!(
-            build_bind_lines("bash", &k).unwrap(),
-            "bind -x '\"\\C-g\": \"xconsoler --summon\"' 2>/dev/null || true\n"
-        );
-    }
-
-    #[test]
-    fn zsh_bind_lines() {
-        let k = keyspec::parse("alt+d").unwrap();
-        assert_eq!(
-            build_bind_lines("zsh", &k).unwrap(),
-            "xconsoler_invoke() { zle -I; xconsoler --summon \"$@\" </dev/tty; zle reset-prompt }\n\
-             zle -N xconsoler_invoke\n\
-             bindkey '\\ed' xconsoler_invoke\n"
-        );
-    }
-
-    #[test]
-    fn unsupported_shell_is_rejected() {
-        let k = keyspec::parse("alt+d").unwrap();
-        assert!(build_bind_lines("fish", &k).is_err());
-    }
-
-    #[test]
-    fn parse_args_defaults() {
-        let cli = parse_args(&args(&[])).unwrap();
-        assert_eq!(cli.store, storage::default_path());
-        assert!(!cli.summon);
-        assert_eq!(cli.wake_key, None);
-        assert_eq!(cli.set_wake_key, None);
-        assert_eq!(cli.command_key, None);
-        assert_eq!(cli.set_command_key, None);
-        assert!(!cli.print_bind);
-        assert!(!cli.print_rows);
-        assert_eq!(cli.print_app, None);
-        assert_eq!(cli.shell, "bash");
-    }
-
-    #[test]
-    fn parse_args_all_flags() {
-        let cli = parse_args(&args(&[
-            "--summon",
-            "--wake-key",
-            "ctrl+g",
-            "--print-bind",
-            "--print-rows",
-            "--print-app",
-            "wechat",
-            "--shell",
-            "zsh",
-            "--store",
-            "/tmp/s.json",
-        ]))
-        .unwrap();
-        assert!(cli.summon);
-        assert_eq!(cli.wake_key.as_deref(), Some("ctrl+g"));
-        assert!(cli.print_bind);
-        assert!(cli.print_rows);
-        assert_eq!(cli.print_app.as_deref(), Some("wechat"));
-        assert_eq!(cli.print_pass, None);
-        assert_eq!(cli.shell, "zsh");
-        assert_eq!(cli.store, PathBuf::from("/tmp/s.json"));
-    }
-
-    #[test]
-    fn parse_args_print_pass_captures_the_whole_spec() {
-        // One argv value: quote the spec in the shell, not in the parser.
-        let cli = parse_args(&args(&["--print-pass", "medium 16"])).unwrap();
-        assert_eq!(cli.print_pass.as_deref(), Some("medium 16"));
-        let cli = parse_args(&args(&["--print-pass", "simple"])).unwrap();
-        assert_eq!(cli.print_pass.as_deref(), Some("simple"));
-        // A bare flag carries the empty spec: the default profile, not an
-        // error (an unknown word inside a given spec still fails later,
-        // in `run_print_pass`).
-        let cli = parse_args(&args(&["--print-pass"])).unwrap();
-        assert_eq!(cli.print_pass.as_deref(), Some(""));
-        assert_eq!(
-            xconsoler::plugins::pw::parse(cli.print_pass.as_deref().unwrap()),
-            Ok(xconsoler::plugins::pw::Request {
-                profile: xconsoler::plugins::pw::COMPLEX,
-                len: 32
-            })
-        );
-    }
-
-    #[test]
-    fn parse_args_print_pass_does_not_eat_a_following_flag() {
-        // A `--`-prefixed argv token is another flag, not a spec: the pw
-        // arm leaves it for its own parser arm (P2-1 regression guard).
-        let cli = parse_args(&args(&["--print-pass", "--summon"])).unwrap();
-        assert_eq!(cli.print_pass.as_deref(), Some(""));
-        assert!(cli.summon);
-
-        let cli = parse_args(&args(&["--summon", "--print-pass", "--shell", "zsh"])).unwrap();
-        assert!(cli.summon);
-        assert_eq!(cli.print_pass.as_deref(), Some(""));
-        assert_eq!(cli.shell, "zsh");
-
-        // Single-dash tokens are still consumed as the spec itself and
-        // rejected later by the pw parser (unknown spec), not by the CLI.
-        let cli = parse_args(&args(&["--print-pass", "-5"])).unwrap();
-        assert_eq!(cli.print_pass.as_deref(), Some("-5"));
-    }
-
-    #[test]
-    fn parse_args_set_wake_key() {
-        let cli = parse_args(&args(&["--set-wake-key", "alt+j"])).unwrap();
-        assert_eq!(cli.set_wake_key.as_deref(), Some("alt+j"));
-    }
-
-    #[test]
-    fn parse_args_command_keys() {
-        let cli = parse_args(&args(&[
-            "--command-key",
-            "ctrl+k",
-            "--set-command-key",
-            "alt+j",
-        ]))
-        .unwrap();
-        assert_eq!(cli.command_key.as_deref(), Some("ctrl+k"));
-        assert_eq!(cli.set_command_key.as_deref(), Some("alt+j"));
-    }
-
-    #[test]
-    fn parse_args_rejects_bad_input() {
-        assert!(parse_args(&args(&["--store"])).is_err());
-        assert!(parse_args(&args(&["--wake-key"])).is_err());
-        assert!(parse_args(&args(&["--set-wake-key"])).is_err());
-        assert!(parse_args(&args(&["--command-key"])).is_err());
-        assert!(parse_args(&args(&["--set-command-key"])).is_err());
-        assert!(parse_args(&args(&["--print-app"])).is_err());
-        assert!(parse_args(&args(&["--shell", "fish"])).is_err());
-        assert!(parse_args(&args(&["--shell"])).is_err());
-        assert!(parse_args(&args(&["--bogus"])).is_err());
-    }
-}
+mod tests;

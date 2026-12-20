@@ -1,0 +1,325 @@
+//! Terminal (TUI) event loop, window auto-fit, and ESC-tail disambiguation
+//! split out of `src/main.rs` so `main.rs` stays focused on routing between
+//! headless CLI, self-drawn Wayland CUI, and terminal fallback.
+
+use std::io::{stdout, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyEvent};
+use crossterm::tty::IsTty;
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+use xconsoler::action;
+use xconsoler::app;
+use xconsoler::escguard::{self, EscGuard};
+use xconsoler::fit;
+use xconsoler::fit_tmux;
+use xconsoler::hooks;
+use xconsoler::input::KeyPress;
+use xconsoler::keyspec::{self, KeySpec};
+use xconsoler::platform;
+use xconsoler::render;
+use xconsoler::state::{self, App, Mode};
+use xconsoler::storage;
+use xconsoler::term::TerminalGuard;
+use xconsoler::tui_input;
+
+use crate::cli::Cli;
+
+const POLL_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Validate interactive TTY + key overrides and run the terminal TUI loop.
+pub fn run_tui(cli: &Cli) -> ! {
+    if !std::io::stdin().is_tty()
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_err()
+    {
+        eprintln!("xconsoler: stdin is not a terminal; run me in an interactive shell");
+        std::process::exit(2);
+    }
+    let wake_override = match cli.wake_key.as_deref().map(keyspec::parse) {
+        Some(Ok(k)) => Some(k),
+        Some(Err(e)) => {
+            eprintln!("xconsoler: {e}");
+            std::process::exit(2);
+        }
+        None => None,
+    };
+    let command_override = match cli.command_key.as_deref().map(keyspec::parse) {
+        Some(Ok(k)) => Some(k),
+        Some(Err(e)) => {
+            eprintln!("xconsoler: {e}");
+            std::process::exit(2);
+        }
+        None => None,
+    };
+
+    let result = (|| -> Result<()> {
+        let _guard = TerminalGuard::enter()?;
+        run_loop(&cli.store, cli.summon, wake_override, command_override)
+    })();
+    if let Err(e) = result {
+        eprintln!("xconsoler: {e:#}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+pub(crate) fn settings_page_owns(app: &App, key: &KeyPress) -> bool {
+    matches!(&app.mode, Mode::Settings(_)) && !keyspec::matches(&app.wake, key)
+}
+
+fn run_loop(
+    path: &Path,
+    summon: bool,
+    wake_override: Option<KeySpec>,
+    command_override: Option<KeySpec>,
+) -> Result<()> {
+    let pf = platform::current();
+    let hooks = hooks::standalone_hooks(pf);
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+    let mut app: App = state::new(storage::load(path), summon);
+    state::refresh_apps(&mut app, &hooks);
+    if let Some(k) = wake_override {
+        app.wake = k;
+    }
+    if let Some(k) = command_override {
+        app.command = k;
+    }
+    let mut guard = EscGuard::new();
+
+    let env = |key: &str| std::env::var_os(key).and_then(|v| v.into_string().ok());
+    let fit_on = fit::enabled(env("XC_ROWS").as_deref(), env("XC_NO_FIT").as_deref());
+    let pane = if fit_on {
+        fit_tmux::session(env("TMUX").as_deref(), env("TMUX_PANE").as_deref())
+    } else {
+        None
+    };
+    let fit = Fit {
+        on: fit_on,
+        wm: fit_on
+            && pane.is_none()
+            && fit::wm_resize_applies(
+                env("DISPLAY").as_deref(),
+                env("WAYLAND_DISPLAY").as_deref(),
+                fit::which("xdotool", env("PATH").as_deref()).is_some(),
+            ),
+        pane,
+    };
+    let passthrough = fit.pane.as_deref().and_then(fit_tmux::allow_passthrough);
+    let mut baseline = crossterm::terminal::size()?.1;
+    let mut pending: Option<Asked> = None;
+
+    loop {
+        fit_window(&fit, &mut pending, &app, Instant::now())?;
+        terminal.draw(|f| render::draw(f, &app))?;
+        if event::poll(POLL_TIMEOUT)? {
+            match event::read()? {
+                Event::Resize(_, rows) => {
+                    if rows != fit::desired_rows(&app) {
+                        baseline = rows;
+                    }
+                    fit_adopt(&mut pending);
+                }
+                Event::Key(key) => {
+                    let mut events = guard.feed(key);
+                    events.extend(resolve_held(&mut guard)?);
+                    for raw_key in events {
+                        let Some(key) = tui_input::from_crossterm_key(raw_key) else {
+                            continue;
+                        };
+                        if settings_page_owns(&app, &key) {
+                            app::apply_settings(&mut app, key, path);
+                        } else {
+                            let act = action::on_key(&app, key);
+                            app::apply_with_hooks(&mut app, act, pf, path, &hooks, None);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if app.quit {
+            break;
+        }
+    }
+    fit_restore(&fit, baseline);
+    if let Some(pane) = fit.pane.as_deref() {
+        fit_tmux::restore_passthrough(pane, passthrough.as_deref());
+    }
+    storage::save(path, &app.store)?;
+    Ok(())
+}
+
+struct Fit {
+    on: bool,
+    wm: bool,
+    pane: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Asked {
+    want: u16,
+    tries: u8,
+    at: Instant,
+    seen: Instant,
+}
+
+fn fit_window(fit: &Fit, pending: &mut Option<Asked>, app: &App, now: Instant) -> Result<()> {
+    if !fit.on {
+        return Ok(());
+    }
+    let want = fit::desired_rows(app);
+    let opening = pending.is_none();
+    let mut asked = match *pending {
+        Some(asked) if asked.want == want => asked,
+        _ => Asked {
+            want,
+            tries: 0,
+            at: now,
+            seen: now,
+        },
+    };
+    if !fit::may_switch(now.duration_since(asked.seen), opening)
+        || !fit::may_ask(asked.tries, now.duration_since(asked.at))
+    {
+        *pending = Some(asked);
+        return Ok(());
+    }
+    let (cols, rows) = crossterm::terminal::size()?;
+    if cols == 0 {
+        return Ok(());
+    }
+    if rows == want {
+        asked.tries = fit::MAX_ASKS;
+        *pending = Some(asked);
+        return Ok(());
+    }
+    let escape = match &fit.pane {
+        Some(pane) => match fit_tmux::outer_request(pane, want) {
+            Some(outer) => fit_tmux::passthrough(&fit::resize_escape(outer, cols)),
+            None => {
+                asked.tries = fit::MAX_ASKS;
+                *pending = Some(asked);
+                return Ok(());
+            }
+        },
+        None => fit::resize_escape(want, cols),
+    };
+    let mut out = stdout();
+    out.write_all(escape.as_bytes())?;
+    out.flush()?;
+    if fit.wm && focused_window_is_ours() {
+        let argv = fit::wm_resize_argv(want, cols);
+        let _ = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status();
+    }
+    asked.tries += 1;
+    asked.at = now;
+    *pending = Some(asked);
+    Ok(())
+}
+
+fn fit_restore(fit: &Fit, baseline: u16) {
+    if !fit.on {
+        return;
+    }
+    let Ok((cols, rows)) = crossterm::terminal::size() else {
+        return;
+    };
+    if cols == 0 || rows == baseline {
+        return;
+    }
+    let escape = match &fit.pane {
+        Some(pane) => match fit_tmux::outer_request(pane, baseline) {
+            Some(outer) => fit_tmux::passthrough(&fit::resize_escape(outer, cols)),
+            None => return,
+        },
+        None => fit::resize_escape(baseline, cols),
+    };
+    let mut out = stdout();
+    let _ = out.write_all(escape.as_bytes());
+    let _ = out.flush();
+    if fit.wm && focused_window_is_ours() {
+        let argv = fit::wm_resize_argv(baseline, cols);
+        let _ = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status();
+    }
+}
+
+#[cfg(unix)]
+fn focused_window_pid() -> Option<u32> {
+    let out = std::process::Command::new("xdotool")
+        .args(["getactivewindow", "getwindowpid"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(unix)]
+fn focused_window_is_ours() -> bool {
+    match focused_window_pid() {
+        Some(pid) => fit::pid_in_ancestry(pid, std::process::id(), fit::parent_pid),
+        None => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn focused_window_is_ours() -> bool {
+    false
+}
+
+fn fit_adopt(pending: &mut Option<Asked>) {
+    if let Some(asked) = pending.as_mut() {
+        asked.tries = fit::MAX_ASKS;
+    }
+}
+
+fn resolve_held(guard: &mut EscGuard) -> Result<Vec<KeyEvent>> {
+    let mut out = Vec::new();
+    while guard.is_holding() {
+        if event::poll(Duration::from_millis(escguard::HOLD_MS))? {
+            if let Event::Key(key) = event::read()? {
+                out.extend(guard.feed(key));
+            } else {
+                out.extend(guard.flush());
+            }
+        } else {
+            out.extend(guard.flush());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xconsoler::input::{key_press, KeyCode, KeyMods};
+
+    #[test]
+    fn wake_key_stays_global_on_the_settings_page() {
+        let mut app = state::new(storage::Store::default(), false);
+        app.mode = Mode::Settings(Box::new(xconsoler::settings::new()));
+        let d = |mods| key_press(KeyCode::Char('d'), mods);
+        assert!(!settings_page_owns(&app, &d(KeyMods::ALT)));
+        assert!(settings_page_owns(&app, &d(KeyMods::NONE)));
+        app.command = keyspec::parse("ctrl+k").unwrap();
+        assert!(settings_page_owns(
+            &app,
+            &key_press(KeyCode::Char('k'), KeyMods::CONTROL)
+        ));
+        app.mode = Mode::Normal;
+        assert!(!settings_page_owns(&app, &d(KeyMods::NONE)));
+    }
+}

@@ -1550,8 +1550,9 @@ dependencies = [
  "crossterm",
  "ratatui",
  "tempfile",
- "unicode-width 0.2.0",
  "xconsoler-core",
+ "xconsoler-cui",
+ "xconsoler-wayland",
 ]
 
 [[package]]
