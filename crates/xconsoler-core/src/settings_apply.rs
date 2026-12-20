@@ -99,14 +99,16 @@ fn resolve(store: &mut Store, effect: Effect) -> (Effect, Option<(bool, String)>
     }
 }
 
-/// Route one key event to the settings page, apply its effect, persist when
-/// the store changed. The store returned by the pure transition replaces
-/// `app.store` wholesale.
-pub fn apply(app: &mut App, key: KeyPress, path: &Path) {
-    let Mode::Settings(st) = std::mem::replace(&mut app.mode, Mode::Normal) else {
-        return;
-    };
-    let (mut st, store, effect) = settings::handle_key(&st, &app.store, key);
+/// Apply a pure `(next_settings, next_store, effect)` transition returned by
+/// [`settings::handle_key`] or pointer helpers (`settings::delete_at_row`),
+/// sharing the single atomic `storage::save` persistence path.
+pub fn apply_transition(
+    app: &mut App,
+    mut st: settings::Settings,
+    store: Store,
+    effect: Effect,
+    path: &Path,
+) {
     app.store = store;
     let (effect, status) = resolve(&mut app.store, effect);
     if status.is_some() {
@@ -115,7 +117,7 @@ pub fn apply(app: &mut App, key: KeyPress, path: &Path) {
     settings::reclamp(&mut st, &app.store);
     match effect {
         Effect::None => app.mode = Mode::Settings(Box::new(st)),
-        Effect::Back => {}
+        Effect::Back => app.mode = Mode::Normal,
         Effect::Save => {
             app.aliases = app.store.aliases.clone();
             // A failed save must not be reported as a successful edit.
@@ -134,6 +136,17 @@ pub fn apply(app: &mut App, key: KeyPress, path: &Path) {
         | Effect::EditShortcut { .. }
         | Effect::RenameTrigger { .. } => app.mode = Mode::Settings(Box::new(st)),
     }
+}
+
+/// Route one key event to the settings page, apply its effect, persist when
+/// the store changed. The store returned by the pure transition replaces
+/// `app.store` wholesale.
+pub fn apply(app: &mut App, key: KeyPress, path: &Path) {
+    let Mode::Settings(st) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+        return;
+    };
+    let (st, store, effect) = settings::handle_key(&st, &app.store, key);
+    apply_transition(app, st, store, effect, path);
 }
 
 #[cfg(test)]

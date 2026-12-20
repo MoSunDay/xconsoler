@@ -17,3 +17,5 @@ wayland-protocols = { version = "0.32", default-features = false, features = [
     "unstable",
 ] }
 calloop = "0.13"
+calloop-wayland-source = "0.3"
+xkeysym = "0.2"

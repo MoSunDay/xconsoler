@@ -1,0 +1,334 @@
+//! Pure event-driven `calloop` runner (`run_overlay`) shared by standalone
+//! `xconsoler` and embedded `linuxrui` (`m0-xconsoler`).
+//!
+//! Zero idle polling timers: wakes exclusively on Wayland socket events,
+//! singleton IPC socket connections, background execution channel completions,
+//! optional host hot-reload signals, and optional scripted `--inject-*` test
+//! timers.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use calloop::channel::{self, Channel, Event as ChannelEvent};
+use calloop::timer::{TimeoutAction, Timer};
+use calloop::{EventLoop, LoopHandle};
+use calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::output::OutputState;
+use smithay_client_toolkit::registry::RegistryState;
+use smithay_client_toolkit::seat::keyboard::Modifiers;
+use smithay_client_toolkit::seat::SeatState;
+use smithay_client_toolkit::shm::Shm;
+use wayland_client::globals::registry_queue_init;
+use wayland_client::Connection;
+
+use xconsoler_core::hooks::{self, PlatformHooks};
+use xconsoler_core::platform::{self, Platform};
+use xconsoler_core::settings;
+use xconsoler_core::state::{self, Mode};
+use xconsoler_core::storage;
+use xconsoler_cui::{
+    default_view_state, empty_scene, kanagawa_wave, load_system_fonts, measure_window_size,
+    CuiFontStack, CuiTheme,
+};
+
+use crate::async_exec;
+use crate::backdrop;
+use crate::ime::{self as wl_ime, ImeDriver, InjectTextStep};
+use crate::keyboard::{self, InjectKeyStep};
+use crate::runner_state::{
+    handle_focus_change, handle_host_signal, handle_ime_event, handle_ipc_request,
+    handle_keyboard_action, render_if_dirty, request_quit, ActivationTokenFn, HostSignal,
+    WaylandState,
+};
+use crate::singleton::{self, Owner};
+use crate::surface::{self, SurfaceConfig, SurfaceHooks, SurfaceMode};
+
+/// Complete startup configuration passed to [`run_overlay`].
+pub struct RuntimeConfig {
+    pub surface: SurfaceConfig,
+    pub theme: CuiTheme,
+    pub fonts: Option<CuiFontStack>,
+    pub platform: Platform,
+    pub store_path: PathBuf,
+    pub hooks: PlatformHooks,
+    pub surface_hooks: SurfaceHooks,
+    pub on_activation: Option<ActivationTokenFn>,
+    pub singleton_owner: Option<Owner>,
+    pub close_on_focus_loss: bool,
+    pub initial_settings: bool,
+    pub initial_token: Option<String>,
+    pub host_rx: Option<Channel<HostSignal>>,
+    pub inject_keys: Option<String>,
+    pub inject_text: Option<String>,
+    pub inject_delay_ms: u64,
+}
+
+/// Construct a standalone [`RuntimeConfig`] using `kanagawa_wave` and default store path.
+pub fn default_runtime_config(store_path: PathBuf) -> RuntimeConfig {
+    let plat = platform::current();
+    RuntimeConfig {
+        surface: surface::default_surface_config(),
+        theme: kanagawa_wave(),
+        fonts: None,
+        platform: plat,
+        store_path,
+        hooks: hooks::standalone_hooks(plat),
+        surface_hooks: surface::noop_surface_hooks(),
+        on_activation: None,
+        singleton_owner: None,
+        close_on_focus_loss: false,
+        initial_settings: false,
+        initial_token: std::env::var("XDG_ACTIVATION_TOKEN").ok(),
+        host_rx: None,
+        inject_keys: None,
+        inject_text: None,
+        inject_delay_ms: 80,
+    }
+}
+
+/// Connect to Wayland, map the self-drawn CUI overlay (plus backdrop in
+/// `Overlay` mode), run the zero-polling `calloop` event loop, and return the
+/// exit code.
+pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
+    // Fail fast on malformed scripted injection specs before mapping a surface.
+    let key_steps = match config.inject_keys.as_deref() {
+        Some(spec) if !spec.trim().is_empty() => keyboard::parse_inject_keys(spec)?,
+        _ => Vec::new(),
+    };
+    let text_steps = match config.inject_text.as_deref() {
+        Some(spec) if !spec.trim().is_empty() => wl_ime::parse_inject_text(spec)?,
+        _ => Vec::new(),
+    };
+
+    let conn = Connection::connect_to_env()
+        .map_err(|e| format!("failed to connect Wayland display: {e}"))?;
+    let (globals, event_queue) =
+        registry_queue_init::<WaylandState>(&conn).map_err(|e| format!("wayland registry: {e}"))?;
+    let qh = event_queue.handle();
+
+    let registry = RegistryState::new(&globals);
+    let output_state = OutputState::new(&globals, &qh);
+    let seat_state = SeatState::new(&globals, &qh);
+    let compositor =
+        CompositorState::bind(&globals, &qh).map_err(|e| format!("no wl_compositor: {e}"))?;
+    let shm = Shm::bind(&globals, &qh).map_err(|e| format!("no wl_shm: {e}"))?;
+
+    let store = storage::load(&config.store_path);
+    let mut app = state::new(store, true);
+    state::refresh_apps(&mut app, &config.hooks);
+    if config.initial_settings {
+        app.mode = Mode::Settings(Box::new(settings::new_for(config.platform)));
+    }
+    let fonts = config.fonts.unwrap_or_else(load_system_fonts);
+    let view = default_view_state(config.surface.max_size.0, config.surface.max_size.1);
+    let initial = measure_window_size(
+        &app,
+        &view.ime,
+        view.logical_max_w,
+        view.logical_max_h,
+        &config.theme,
+    );
+    config.surface.initial_size = initial;
+
+    let (popup, layer_shell) = surface::create_popup_surface(
+        &globals,
+        &compositor,
+        &shm,
+        &config.surface,
+        &qh,
+        &mut config.surface_hooks,
+    )?;
+    let viewporter = backdrop::bind_viewporter(&globals, &qh);
+    let backdrop = if config.surface.mode == SurfaceMode::Overlay {
+        layer_shell.as_ref().and_then(|ls| {
+            backdrop::create_backdrop(&compositor, ls, &shm, viewporter.as_ref(), &qh).ok()
+        })
+    } else {
+        None
+    };
+
+    let mut ime_driver = ImeDriver::default();
+    ime_driver.manager = wl_ime::bind_manager(&globals, &qh);
+    let initial_seat = seat_state.seats().next();
+    if let Some(seat) = initial_seat.as_ref() {
+        wl_ime::attach_seat(&mut ime_driver, seat, &qh);
+    }
+
+    let mut event_loop: EventLoop<'static, WaylandState> =
+        EventLoop::try_new().map_err(|e| format!("calloop init: {e}"))?;
+    let loop_handle = event_loop.handle();
+
+    let (exec_tx, exec_rx) = channel::channel();
+    let mut state = WaylandState {
+        conn: conn.clone(),
+        registry,
+        output_state,
+        seat_state,
+        shm,
+        compositor,
+        qh,
+        popup,
+        viewporter,
+        backdrop,
+        ime_driver,
+        seat: initial_seat,
+        keyboard: None,
+        pointer: None,
+        touch: None,
+        modifiers: Modifiers::default(),
+        last_input_serial: None,
+        pointer_on_popup: false,
+        pointer_on_backdrop: false,
+        pointer_pos: (0.0, 0.0),
+        active_touch: None,
+        keyboard_focus: false,
+        had_keyboard_focus: false,
+        app,
+        view,
+        scene: empty_scene(initial.0, initial.1),
+        fonts,
+        theme: config.theme,
+        hooks: config.hooks,
+        surface_hooks: config.surface_hooks,
+        on_activation: config.on_activation,
+        platform: config.platform,
+        store_path: config.store_path,
+        close_on_focus_loss: config.close_on_focus_loss,
+        forwarded_token: config.initial_token,
+        singleton_owner: config.singleton_owner,
+        loop_handle: loop_handle.clone(),
+        repeat_timer: None,
+        exec_tx,
+        exec_in_flight: false,
+        dirty: true,
+        first_frame: false,
+        quit_code: None,
+    };
+
+    WaylandSource::new(conn, event_queue)
+        .insert(loop_handle.clone())
+        .map_err(|e| format!("insert wayland source: {e}"))?;
+
+    if let Some(owner) = state.singleton_owner.as_ref() {
+        singleton::register_owner_source(&loop_handle, owner, |st| {
+            let reqs = st
+                .singleton_owner
+                .as_ref()
+                .map(singleton::drain_requests)
+                .unwrap_or_default();
+            for req in reqs {
+                handle_ipc_request(st, req);
+            }
+            render_if_dirty(st);
+        })?;
+    }
+
+    loop_handle
+        .insert_source(exec_rx, |ev, _, st| {
+            if let ChannelEvent::Msg(done) = ev {
+                st.exec_in_flight = false;
+                async_exec::apply_exec_finished(&mut st.app, done);
+                st.dirty = true;
+                if st.app.quit {
+                    request_quit(st, 0);
+                } else {
+                    render_if_dirty(st);
+                }
+            }
+        })
+        .map_err(|e| format!("insert exec channel: {e}"))?;
+
+    if let Some(host_rx) = config.host_rx {
+        loop_handle
+            .insert_source(host_rx, |ev, _, st| {
+                if let ChannelEvent::Msg(sig) = ev {
+                    handle_host_signal(st, sig);
+                    render_if_dirty(st);
+                }
+            })
+            .map_err(|e| format!("insert host channel: {e}"))?;
+    }
+
+    if !key_steps.is_empty() {
+        schedule_key_steps(&loop_handle, key_steps, config.inject_delay_ms)?;
+    }
+    if !text_steps.is_empty() {
+        schedule_text_steps(&loop_handle, text_steps, config.inject_delay_ms)?;
+    }
+
+    let _ = state.conn.flush();
+    while state.quit_code.is_none() {
+        event_loop
+            .dispatch(None, &mut state)
+            .map_err(|e| format!("calloop dispatch: {e}"))?;
+        render_if_dirty(&mut state);
+    }
+
+    backdrop::destroy_backdrop(&mut state.backdrop);
+    surface::destroy_popup_surface(&mut state.popup, &mut state.surface_hooks);
+    let _ = state.conn.flush();
+    Ok(state.quit_code.unwrap_or(0))
+}
+
+fn schedule_key_steps(
+    handle: &LoopHandle<'_, WaylandState>,
+    steps: Vec<InjectKeyStep>,
+    base_delay_ms: u64,
+) -> Result<(), String> {
+    let mut at_ms = base_delay_ms;
+    for step in steps {
+        match step {
+            InjectKeyStep::SleepMs(ms) => at_ms = at_ms.saturating_add(ms),
+            InjectKeyStep::Action(act) => {
+                let timer = Timer::from_duration(Duration::from_millis(at_ms));
+                handle
+                    .insert_source(timer, move |_, _, st| {
+                        handle_keyboard_action(st, act);
+                        render_if_dirty(st);
+                        TimeoutAction::Drop
+                    })
+                    .map_err(|e| format!("inject key timer: {e}"))?;
+                at_ms = at_ms.saturating_add(15);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn schedule_text_steps(
+    handle: &LoopHandle<'_, WaylandState>,
+    steps: Vec<InjectTextStep>,
+    base_delay_ms: u64,
+) -> Result<(), String> {
+    let mut at_ms = base_delay_ms;
+    for step in steps {
+        match step {
+            InjectTextStep::SleepMs(ms) => at_ms = at_ms.saturating_add(ms),
+            InjectTextStep::Ime(ev) => {
+                let timer = Timer::from_duration(Duration::from_millis(at_ms));
+                handle
+                    .insert_source(timer, move |_, _, st| {
+                        handle_ime_event(st, &ev);
+                        render_if_dirty(st);
+                        TimeoutAction::Drop
+                    })
+                    .map_err(|e| format!("inject text timer: {e}"))?;
+                at_ms = at_ms.saturating_add(15);
+            }
+            InjectTextStep::FocusLoss => {
+                let timer = Timer::from_duration(Duration::from_millis(at_ms));
+                handle
+                    .insert_source(timer, |_, _, st| {
+                        st.had_keyboard_focus = true;
+                        handle_focus_change(st, false);
+                        render_if_dirty(st);
+                        TimeoutAction::Drop
+                    })
+                    .map_err(|e| format!("inject focus-loss timer: {e}"))?;
+                at_ms = at_ms.saturating_add(15);
+            }
+        }
+    }
+    Ok(())
+}
