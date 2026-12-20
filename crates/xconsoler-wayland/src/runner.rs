@@ -18,6 +18,7 @@ use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::registry::RegistryState;
 use smithay_client_toolkit::seat::keyboard::Modifiers;
 use smithay_client_toolkit::seat::SeatState;
+use smithay_client_toolkit::shell::wlr_layer::LayerShell;
 use smithay_client_toolkit::shm::Shm;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::Connection;
@@ -135,22 +136,24 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
     );
     config.surface.initial_size = initial;
 
-    let (popup, layer_shell) = surface::create_popup_surface(
+    let viewporter = backdrop::bind_viewporter(&globals, &qh);
+    let (pre_layer_shell, backdrop) = if config.surface.mode == SurfaceMode::Overlay {
+        let ls = LayerShell::bind(&globals, &qh)
+            .map_err(|e| format!("no zwlr_layer_shell_v1: {e}"))?;
+        let bd = backdrop::create_backdrop(&compositor, &ls, &shm, viewporter.as_ref(), &qh).ok();
+        (Some(ls), bd)
+    } else {
+        (None, None)
+    };
+    let (popup, _layer_shell) = surface::create_popup_surface_with_layer(
         &globals,
         &compositor,
         &shm,
         &config.surface,
+        pre_layer_shell,
         &qh,
         &mut config.surface_hooks,
     )?;
-    let viewporter = backdrop::bind_viewporter(&globals, &qh);
-    let backdrop = if config.surface.mode == SurfaceMode::Overlay {
-        layer_shell.as_ref().and_then(|ls| {
-            backdrop::create_backdrop(&compositor, ls, &shm, viewporter.as_ref(), &qh).ok()
-        })
-    } else {
-        None
-    };
 
     let activation = activation::bind(&globals, &qh);
     let mut ime_driver = ImeDriver::default();

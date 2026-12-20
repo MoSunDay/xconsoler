@@ -102,14 +102,22 @@ impl LayerShellHandler for WaylandState {
     fn configure(
         &mut self,
         conn: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
         if backdrop::is_backdrop_layer(self.backdrop.as_ref(), layer) {
             if let Some(b) = self.backdrop.as_mut() {
-                if backdrop::configure_backdrop(b, configure.new_size.0, configure.new_size.1) {
+                if backdrop::configure_backdrop_with_cutout(
+                    b,
+                    &self.compositor,
+                    configure.new_size.0,
+                    configure.new_size.1,
+                    self.popup.logical_size,
+                    self.popup.margin_top,
+                    qh,
+                ) {
                     let _ = conn.flush();
                 }
             }

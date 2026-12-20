@@ -7,6 +7,7 @@ description = "Standalone pure-Rust Wayland Layer-Shell/XDG surface host, backdr
 [target.'cfg(target_os = "linux")'.dependencies]
 xconsoler-core = { path = "../xconsoler-core", default-features = false }
 xconsoler-cui = { path = "../xconsoler-cui" }
+xconsoler-voice = { path = "../xconsoler-voice" }
 wayland-client = { version = "0.31", default-features = false }
 smithay-client-toolkit = { version = "0.19", default-features = false, features = [
     "xkbcommon",

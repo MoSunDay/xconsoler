@@ -2514,6 +2514,7 @@ dependencies = [
  "xconsoler-core",
  "xconsoler-cui",
  "xconsoler-desktop",
+ "xconsoler-voice",
  "xconsoler-wayland",
 ]
 
@@ -2550,7 +2551,12 @@ dependencies = [
  "winit",
  "xconsoler-core",
  "xconsoler-cui",
+ "xconsoler-voice",
 ]
+
+[[package]]
+name = "xconsoler-voice"
+version = "0.1.0"
 
 [[package]]
 name = "xconsoler-wayland"
@@ -2563,6 +2569,7 @@ dependencies = [
  "wayland-protocols",
  "xconsoler-core",
  "xconsoler-cui",
+ "xconsoler-voice",
  "xkeysym",
 ]
 

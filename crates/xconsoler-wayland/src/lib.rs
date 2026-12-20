@@ -21,6 +21,11 @@ pub mod runner_state;
 pub mod shm_swapchain;
 pub mod singleton;
 pub mod surface;
+pub mod voice_overlay;
+mod voice_overlay_handlers;
+mod voice_overlay_state;
+
+pub use xconsoler_voice;
 
 pub use activation::{
     bind as bind_activation, decide as decide_activation, ActivationDriver, TokenDecision,
@@ -50,4 +55,8 @@ pub use surface::{
     set_blur_enabled, BufferSlot, PopupSurface, PresentOutcome, ShellSurface, ShmLayout,
     SurfaceConfig, SurfaceDestroyCallback, SurfaceHooks, SurfaceMode, SurfaceSizeCallback,
     DEFAULT_APP_ID, DEFAULT_MARGIN_TOP,
+};
+pub use voice_overlay::{
+    default_voice_overlay_config, run_voice_overlay, VoiceHostSignal, VoiceOverlayConfig,
+    DEFAULT_VOICE_APP_ID, DEFAULT_VOICE_MARGIN_BOTTOM,
 };

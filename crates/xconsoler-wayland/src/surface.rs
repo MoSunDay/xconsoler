@@ -1,6 +1,11 @@
-//! Wayland shell surface (`wlr-layer-shell` `Layer::Overlay` + `--mode window`
+//! Wayland shell surface (`wlr-layer-shell` `Layer::Top` + `--mode window`
 //! `xdg-shell` fallback), HiDPI scale handling, dynamic resize, and
 //! [`SurfaceHooks`] lifecycle callbacks for standalone and `linuxrui` hosts.
+//!
+//! Uses `Layer::Top` (rather than `Layer::Overlay`) in `Overlay` mode so Wayland
+//! IME candidate popups (`zwp_input_panel_v1` in Wayfire's `UNMANAGED` layer and
+//! `zwp_input_popup_surface_v2` on wlroots) always render cleanly above the
+//! launcher input box.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -51,7 +56,8 @@ pub const DEFAULT_APP_ID: &str = "xconsoler";
 /// Surface presentation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SurfaceMode {
-    /// `wlr-layer-shell` `Layer::Overlay`, top-centered, exclusive keyboard focus.
+    /// `wlr-layer-shell` `Layer::Top`, top-centered, exclusive keyboard focus
+    /// (sits below compositor IME candidate popups so IME never hides behind it).
     #[default]
     Overlay,
     /// Borderless `xdg-shell` toplevel fallback (`--mode window`).
@@ -130,6 +136,7 @@ pub struct PopupSurface {
     pub attached: usize,
     pub logical_size: (u32, u32),
     pub desired_size: (u32, u32),
+    pub margin_top: i32,
     pub scale: u32,
     pub configured: bool,
     pub blur_enabled: bool,
@@ -167,17 +174,53 @@ where
         + Dispatch<wl_region::WlRegion, ()>
         + 'static,
 {
+    create_popup_surface_with_layer(globals, compositor, shm, config, None, qh, hooks)
+}
+
+/// Same as [`create_popup_surface`], reusing an already-bound `LayerShell`
+/// global so `runner` can create the backdrop on `Layer::Top` first.
+pub(crate) fn create_popup_surface_with_layer<D>(
+    globals: &GlobalList,
+    compositor: &CompositorState,
+    shm: &Shm,
+    config: &SurfaceConfig,
+    existing_layer_shell: Option<LayerShell>,
+    qh: &QueueHandle<D>,
+    hooks: &mut SurfaceHooks,
+) -> Result<(PopupSurface, Option<LayerShell>), String>
+where
+    D: CompositorHandler
+        + LayerShellHandler
+        + WindowHandler
+        + ShmHandler
+        + Dispatch<wl_surface::WlSurface, SurfaceData>
+        + Dispatch<ZwlrLayerShellV1, GlobalData>
+        + Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceData>
+        + Dispatch<XdgWmBase, GlobalData>
+        + Dispatch<ZxdgDecorationManagerV1, GlobalData>
+        + Dispatch<XdgSurface, WindowData>
+        + Dispatch<XdgToplevel, WindowData>
+        + Dispatch<ZxdgToplevelDecorationV1, WindowData>
+        + Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>>
+        + Dispatch<ExtBackgroundEffectManagerV1, ()>
+        + Dispatch<ExtBackgroundEffectSurfaceV1, ()>
+        + Dispatch<wl_region::WlRegion, ()>
+        + 'static,
+{
     let w = config.initial_size.0.max(1);
     let h = config.initial_size.1.max(1);
     let created = compositor.create_surface(qh);
     let (shell, layer_shell) = match config.mode {
         SurfaceMode::Overlay => {
-            let ls = LayerShell::bind(globals, qh)
-                .map_err(|e| format!("no zwlr_layer_shell_v1: {e}"))?;
+            let ls = match existing_layer_shell {
+                Some(ls) => ls,
+                None => LayerShell::bind(globals, qh)
+                    .map_err(|e| format!("no zwlr_layer_shell_v1: {e}"))?,
+            };
             let layer = ls.create_layer_surface(
                 qh,
                 created.clone(),
-                Layer::Overlay,
+                Layer::Top,
                 Some(config.app_id.as_str()),
                 None,
             );
@@ -219,6 +262,7 @@ where
         attached: usize::MAX,
         logical_size: (w, h),
         desired_size: (w, h),
+        margin_top: config.margin_top,
         scale: 1,
         configured: false,
         blur_enabled: config.blur,

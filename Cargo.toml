@@ -4,6 +4,7 @@ members = [
     ".",
     "crates/xconsoler-core",
     "crates/xconsoler-cui",
+    "crates/xconsoler-voice",
     "crates/xconsoler-wayland",
     "crates/xconsoler-desktop",
 ]
@@ -26,6 +27,7 @@ desktop = ["dep:xconsoler-cui", "dep:xconsoler-desktop"]
 
 [dependencies]
 xconsoler-core = { path = "crates/xconsoler-core" }
+xconsoler-voice = { path = "crates/xconsoler-voice" }
 xconsoler-cui = { path = "crates/xconsoler-cui", optional = true }
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
@@ -56,6 +58,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.xconsoler-core]
+opt-level = 3
+
+[profile.release.package.xconsoler-voice]
 opt-level = 3
 
 [profile.release.package.xconsoler-wayland]

@@ -14,6 +14,7 @@ pub mod raster;
 pub mod scene;
 pub mod theme;
 pub mod views;
+pub mod voice;
 
 pub use font::{
     discover_font_paths, elide_to_px, from_font_paths, load_system_fonts, measure_text, shape_line,

@@ -1,0 +1,8 @@
+[package]
+name = "xconsoler-voice"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency pure-Rust full-duplex OpenCoder voice-control runtime (Ctrl+K), multi-engine ASR/TTS, 3-layer AEC, VAD, barge-in, and voice IPC for xconsoler"
+
+[dependencies]

@@ -166,6 +166,15 @@ pub fn render_if_dirty(st: &mut WaylandState) {
     ) {
         Ok(PresentOutcome::Committed { .. }) => {
             st.dirty = false;
+            if let Some(b) = st.backdrop.as_mut() {
+                let _ = crate::backdrop::sync_backdrop_cutout(
+                    b,
+                    &st.compositor,
+                    st.popup.logical_size,
+                    st.popup.margin_top,
+                    &st.qh,
+                );
+            }
             if st.first_frame {
                 st.frame_pending = true;
             } else {

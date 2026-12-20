@@ -13,6 +13,7 @@
 //! `xconsoler-cui`, and `xconsoler-cui::interaction`.
 
 mod cli;
+mod opencoder_cmd;
 #[cfg(feature = "tui")]
 mod tui_runner;
 
@@ -62,6 +63,9 @@ fn main() {
     }
     if let Some(spec) = cli.print_pass.clone() {
         run_print_pass(&spec);
+    }
+    if let Some(action) = cli.opencoder_action {
+        opencoder_cmd::run_opencoder_action(&cli, action);
     }
 
     match select_frontend(&cli, has_graphical_session()) {

@@ -11,6 +11,9 @@ pub mod blit;
 mod events;
 pub mod keys;
 pub mod runner;
+pub mod voice_runner;
 
 pub use keys::{mods_from_winit, translate_winit_key, DesktopKeyAction};
 pub use runner::{default_desktop_config, run_desktop, DesktopConfig};
+pub use voice_runner::{default_voice_desktop_config, run_voice_desktop, VoiceDesktopConfig};
+pub use xconsoler_voice;

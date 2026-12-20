@@ -35,6 +35,15 @@ GUI OPTIONS (Linux Wayland & macOS self-drawn pure-CUI):
     --inject-text <spec>  scripted IME preedit/commit sequence for testing (Linux)
     --inject-delay-ms <n> initial delay before scripted injection (default: 80)
 
+OPENCODER VOICE MODE (Ctrl+K full-duplex voice-control overlay):
+    --opencoder-toggle    toggle continuous full-duplex OpenCoder voice session
+    --opencoder-stop      stop active OpenCoder voice session and exit 0
+    --opencoder-cancel    cancel active speech/turn/TTS while keeping session
+    --opencoder-flush     immediately submit currently spoken utterance
+    --opencoder-status    print active OpenCoder voice session JSON status
+    --opencoder-config <path>
+                          override voice/OpenCoder TOML config file path
+
 LEGACY / TUI / HEADLESS OPTIONS:
     --summon              shell-keybind TUI mode: starts shown, wake key/Esc quits
     --wake-key <spec>     wake key for this run only (e.g. alt+d, ctrl+g)
@@ -65,6 +74,16 @@ pub enum ThemeChoice {
     GlassLight,
 }
 
+/// Optional OpenCoder full-duplex voice-control sub-action (`Ctrl+K`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpencoderAction {
+    Toggle,
+    Stop,
+    Cancel,
+    Flush,
+    Status,
+}
+
 /// Parsed command line (plain data).
 #[derive(Debug)]
 pub struct Cli {
@@ -91,6 +110,8 @@ pub struct Cli {
     pub inject_keys: Option<String>,
     pub inject_text: Option<String>,
     pub inject_delay_ms: u64,
+    pub opencoder_action: Option<OpencoderAction>,
+    pub opencoder_config: Option<PathBuf>,
 }
 
 /// Pure graphical-session detector shared across Linux and macOS:
@@ -174,6 +195,8 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         inject_keys: None,
         inject_text: None,
         inject_delay_ms: 80,
+        opencoder_action: None,
+        opencoder_config: None,
     };
     let mut i = 1;
     while i < args.len() {
@@ -242,6 +265,20 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
                 cli.inject_delay_ms = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --inject-delay-ms value {raw:?}"))?;
+            }
+            "--opencoder-toggle" | "--opencoder" => {
+                cli.opencoder_action = Some(OpencoderAction::Toggle);
+            }
+            "--opencoder-stop" => cli.opencoder_action = Some(OpencoderAction::Stop),
+            "--opencoder-cancel" => cli.opencoder_action = Some(OpencoderAction::Cancel),
+            "--opencoder-flush" => cli.opencoder_action = Some(OpencoderAction::Flush),
+            "--opencoder-status" => cli.opencoder_action = Some(OpencoderAction::Status),
+            "--opencoder-config" => {
+                cli.opencoder_config = Some(PathBuf::from(next_value(
+                    args,
+                    &mut i,
+                    "--opencoder-config",
+                )?));
             }
             other => return Err(format!("unknown argument: {other}")),
         }
