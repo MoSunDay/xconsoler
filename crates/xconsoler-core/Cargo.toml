@@ -14,9 +14,15 @@ base64 = "0.22"
 dirs = "5"
 # Cell widths for the caret window: CJK/emoji take two columns.
 unicode-width = "0.2"
-# Text-only, no system clipboard libs: X11 via pure-Rust x11rb, macOS natively.
-arboard = { version = "3", default-features = false }
 anyhow = "1"
+
+# Text-only, no system clipboard C libs:
+# Linux enables pure-Rust Wayland data-control + X11 x11rb; macOS uses native pasteboard.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+arboard = { version = "3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
