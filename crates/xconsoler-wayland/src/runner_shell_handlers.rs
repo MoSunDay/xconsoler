@@ -26,6 +26,10 @@ use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3,
     zwp_text_input_v3::{self, ZwpTextInputV3},
 };
+use wayland_protocols::xdg::activation::v1::client::{
+    xdg_activation_token_v1::{self, XdgActivationTokenV1},
+    xdg_activation_v1::{self, XdgActivationV1},
+};
 
 use xconsoler_core::app as core_app;
 use xconsoler_core::ime::ImeState;
@@ -34,7 +38,9 @@ use xconsoler_core::state::Mode;
 
 use crate::backdrop;
 use crate::ime as wl_ime;
-use crate::runner_state::{handle_ime_event, render_if_dirty, request_quit, WaylandState};
+use crate::runner_state::{
+    complete_pending_activation, handle_ime_event, render_if_dirty, request_quit, WaylandState,
+};
 use crate::surface;
 
 impl CompositorHandler for WaylandState {
@@ -144,6 +150,33 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for WaylandState {
             if state.dirty {
                 render_if_dirty(state);
             }
+        }
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for WaylandState {
+    fn event(
+        _: &mut Self,
+        _: &XdgActivationV1,
+        _: xdg_activation_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            complete_pending_activation(state, Some(token));
         }
     }
 }

@@ -32,6 +32,7 @@ use xconsoler_cui::{
     CuiFontStack, CuiTheme,
 };
 
+use crate::activation;
 use crate::async_exec;
 use crate::backdrop;
 use crate::ime::{self as wl_ime, ImeDriver, InjectTextStep};
@@ -148,6 +149,7 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         None
     };
 
+    let activation = activation::bind(&globals, &qh);
     let mut ime_driver = ImeDriver::default();
     ime_driver.manager = wl_ime::bind_manager(&globals, &qh);
     let initial_seat = seat_state.seats().next();
@@ -171,6 +173,7 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         popup,
         viewporter,
         backdrop,
+        activation,
         ime_driver,
         seat: initial_seat,
         keyboard: None,
@@ -265,6 +268,9 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         render_if_dirty(&mut state);
     }
 
+    if let Some(reg) = activation::finish_pending(&mut state.activation) {
+        state.loop_handle.remove(reg);
+    }
     backdrop::destroy_backdrop(&mut state.backdrop);
     surface::destroy_popup_surface(&mut state.popup, &mut state.surface_hooks);
     let _ = state.conn.flush();

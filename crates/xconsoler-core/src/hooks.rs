@@ -135,6 +135,18 @@ pub fn build_app_meta(
         push_key(&mut keys, lower.clone());
         for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
             push_key(&mut keys, word.to_string());
+            for ac in pinyin::acronyms(word) {
+                push_key(&mut keys, ac.clone());
+                if !pinyin_initials.contains(&ac) {
+                    pinyin_initials.push(ac);
+                }
+            }
+        }
+        for ac in pinyin::acronyms(&lower) {
+            push_key(&mut keys, ac.clone());
+            if !pinyin_initials.contains(&ac) {
+                pinyin_initials.push(ac);
+            }
         }
     }
     AppCandidateMeta {

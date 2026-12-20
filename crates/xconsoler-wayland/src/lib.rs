@@ -4,6 +4,7 @@
 //! surface management, full xkb/IME/pointer input pipeline, and zero-polling
 //! `calloop` runner.
 
+pub mod activation;
 pub mod async_exec;
 pub mod backdrop;
 pub mod delegates;
@@ -18,6 +19,10 @@ pub mod shm_swapchain;
 pub mod singleton;
 pub mod surface;
 
+pub use activation::{
+    bind as bind_activation, decide as decide_activation, ActivationDriver, TokenDecision,
+    TOKEN_DEADLINE,
+};
 pub use backdrop::{
     bind_viewporter, configure_backdrop, create_backdrop, destroy_backdrop, is_backdrop_layer,
     is_backdrop_surface, route_pointer_event, BackdropSurface, PointerRouting, BACKDROP_APP_ID,
