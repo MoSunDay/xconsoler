@@ -61,11 +61,15 @@ pub fn app_meta_from_entry(entry: &desktop::Entry) -> AppCandidateMeta {
         .and_then(|e| e.split_whitespace().next())
         .and_then(|word| Path::new(word).file_name())
         .map(|s| s.to_string_lossy().into_owned());
+    // When `entry.keys` is already populated (including cached pinyin acronyms
+    // from `app-scan.json`), skip recomputing pinyin tables on warm startup.
     let mut pinyin_initials = Vec::new();
-    for name in &entry.names {
-        for ac in pinyin::acronyms(&name.to_lowercase()) {
-            if !pinyin_initials.contains(&ac) {
-                pinyin_initials.push(ac);
+    if entry.keys.is_empty() {
+        for name in &entry.names {
+            for ac in pinyin::acronyms(&name.to_lowercase()) {
+                if !pinyin_initials.contains(&ac) {
+                    pinyin_initials.push(ac);
+                }
             }
         }
     }

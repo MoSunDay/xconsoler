@@ -54,11 +54,22 @@ impl CompositorHandler for WaylandState {
         if *surface == self.popup.surface
             && surface::apply_scale(&mut self.popup, new_factor, &mut self.surface_hooks)
         {
+            self.frame_pending = false;
             self.dirty = true;
         }
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if *surface == self.popup.surface {
+            self.frame_pending = false;
+        }
+    }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
@@ -111,6 +122,7 @@ impl LayerShellHandler for WaylandState {
             &mut self.surface_hooks,
         );
         if first_cfg || resized {
+            self.frame_pending = false;
             self.dirty = true;
         }
     }
@@ -134,6 +146,7 @@ impl WindowHandler for WaylandState {
         let first_cfg = !self.popup.configured;
         let resized = surface::apply_configure(&mut self.popup, w, h, &mut self.surface_hooks);
         if first_cfg || resized {
+            self.frame_pending = false;
             self.dirty = true;
         }
     }

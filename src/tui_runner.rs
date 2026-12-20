@@ -115,10 +115,16 @@ fn run_loop(
     let passthrough = fit.pane.as_deref().and_then(fit_tmux::allow_passthrough);
     let mut baseline = crossterm::terminal::size()?.1;
     let mut pending: Option<Asked> = None;
+    let mut dirty = true;
 
     loop {
-        fit_window(&fit, &mut pending, &app, Instant::now())?;
-        terminal.draw(|f| render::draw(f, &app))?;
+        if dirty || pending.is_some_and(|p| p.tries < fit::MAX_ASKS) {
+            fit_window(&fit, &mut pending, &app, Instant::now())?;
+        }
+        if dirty {
+            terminal.draw(|f| render::draw(f, &app))?;
+            dirty = false;
+        }
         if event::poll(POLL_TIMEOUT)? {
             match event::read()? {
                 Event::Resize(_, rows) => {
@@ -126,6 +132,7 @@ fn run_loop(
                         baseline = rows;
                     }
                     fit_adopt(&mut pending);
+                    dirty = true;
                 }
                 Event::Key(key) => {
                     let mut events = guard.feed(key);
@@ -140,6 +147,7 @@ fn run_loop(
                             let act = action::on_key(&app, key);
                             app::apply_with_hooks(&mut app, act, pf, path, &hooks, None);
                         }
+                        dirty = true;
                     }
                 }
                 _ => {}

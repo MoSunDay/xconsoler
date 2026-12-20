@@ -220,6 +220,7 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         paste_in_flight: false,
         dirty: true,
         first_frame: false,
+        frame_pending: false,
         quit_code: None,
     };
 

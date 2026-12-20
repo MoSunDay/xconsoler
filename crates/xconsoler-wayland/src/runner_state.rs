@@ -99,6 +99,7 @@ pub struct WaylandState {
     pub paste_in_flight: bool,
     pub dirty: bool,
     pub first_frame: bool,
+    pub frame_pending: bool,
     pub quit_code: Option<i32>,
 }
 
@@ -110,14 +111,22 @@ pub fn request_quit(st: &mut WaylandState, code: i32) {
 }
 
 /// Rebuild the CUI scene, sync IME cursor rectangle, and paint into a free
-/// double-buffered `wl_shm` slot when dirty and configured.
+/// double-buffered `wl_shm` slot when dirty, configured, and paced to compositor
+/// `wl_surface::frame` vsync callbacks.
 pub fn render_if_dirty(st: &mut WaylandState) {
-    if !st.dirty || !st.popup.configured || st.quit_code.is_some() {
+    if !st.dirty
+        || !st.popup.configured
+        || st.quit_code.is_some()
+        || (st.frame_pending && st.first_frame)
+    {
         return;
     }
     st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.theme);
     wl_ime::sync_cursor_rect(&mut st.ime_driver, st.scene.caret_rect);
 
+    if st.first_frame {
+        st.popup.surface.frame(&st.qh, st.popup.surface.clone());
+    }
     match surface::present_scene(
         &mut st.popup,
         &st.compositor,
@@ -128,6 +137,9 @@ pub fn render_if_dirty(st: &mut WaylandState) {
     ) {
         Ok(PresentOutcome::Committed { .. }) => {
             st.dirty = false;
+            if st.first_frame {
+                st.frame_pending = true;
+            }
             st.first_frame = true;
             let _ = st.conn.flush();
         }
