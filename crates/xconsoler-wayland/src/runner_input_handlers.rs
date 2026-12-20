@@ -218,7 +218,8 @@ impl PointerHandler for WaylandState {
                     vertical,
                     ..
                 } => {
-                    let dy = if vertical.discrete != 0 {
+                    let discrete = vertical.discrete != 0;
+                    let dy = if discrete {
                         vertical.discrete as f32
                     } else {
                         vertical.absolute as f32
@@ -233,6 +234,7 @@ impl PointerHandler for WaylandState {
                         PointerEvent::Scroll {
                             delta_x: dx,
                             delta_y: dy,
+                            discrete,
                             x,
                             y,
                         },

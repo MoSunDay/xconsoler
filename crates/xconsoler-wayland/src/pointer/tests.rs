@@ -63,6 +63,7 @@ fn pointer_click_to_caret_hover_scroll_clear_and_backdrop_ime_guard() {
         PointerEvent::Scroll {
             delta_x: 0.0,
             delta_y: 1.0,
+            discrete: true,
             x: 100.0,
             y: 120.0,
         },

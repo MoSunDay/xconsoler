@@ -12,10 +12,11 @@ pub mod status;
 
 use xconsoler_core::commands;
 use xconsoler_core::ime::ImeState;
+use xconsoler_core::settings as core_settings;
 use xconsoler_core::state::{self, App, Mode};
 
 use crate::font::CuiFontStack;
-use crate::layout::{compute_bar_metrics_for_rows, compute_settings_metrics};
+use crate::layout::{compute_bar_metrics_for_rows, compute_settings_metrics_for_rows};
 use crate::scene::{empty_scene, CuiScene, HitTarget};
 use crate::theme::CuiTheme;
 
@@ -86,16 +87,19 @@ pub fn build_scene(
             scene
         }
         Mode::Settings(st) => {
-            let m = compute_settings_metrics(
+            let all_rows = core_settings::rows(&app.aliases, st.expanded);
+            let m = compute_settings_metrics_for_rows(
                 st,
-                &app.aliases,
+                all_rows.len(),
                 view_state.logical_max_w,
                 view_state.logical_max_h,
                 theme,
             );
             let mut scene = empty_scene(m.logical_w, m.logical_h);
             chrome::paint_card_chrome(&mut scene, m.logical_w, m.logical_h, theme);
-            settings::paint_settings(&mut scene, st, &app.aliases, view_state, &m, fonts, theme);
+            settings::paint_settings_with_rows(
+                &mut scene, st, &app.aliases, &all_rows, view_state, &m, fonts, theme,
+            );
             scene
         }
     }

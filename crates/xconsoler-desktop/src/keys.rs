@@ -18,6 +18,24 @@ pub enum DesktopKeyAction {
     Paste,
 }
 
+/// True when `act` may repeat while a key is held (matches Linux Wayland
+/// `xconsoler-wayland/src/keyboard.rs`: blocks repeat on Paste, Enter, Esc,
+/// Tab, and modifier chords).
+pub fn is_repeatable_action(act: DesktopKeyAction) -> bool {
+    match act {
+        DesktopKeyAction::Paste => false,
+        DesktopKeyAction::Key(kp) => {
+            if kp.mods.ctrl || kp.mods.alt || kp.mods.super_key {
+                return false;
+            }
+            !matches!(
+                kp.code,
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab
+            )
+        }
+    }
+}
+
 /// Convert `winit` [`ModifiersState`] into toolkit-agnostic [`KeyMods`].
 pub fn mods_from_winit(m: ModifiersState) -> KeyMods {
     KeyMods {

@@ -124,14 +124,13 @@ pub fn render_if_dirty(st: &mut WaylandState) {
     st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.theme);
     wl_ime::sync_cursor_rect(&mut st.ime_driver, st.scene.caret_rect);
 
-    if st.first_frame {
-        st.popup.surface.frame(&st.qh, st.popup.surface.clone());
-    }
     match surface::present_scene(
         &mut st.popup,
         &st.compositor,
+        &st.shm,
         &st.scene,
         &st.fonts,
+        st.first_frame,
         &st.qh,
         &mut st.surface_hooks,
     ) {
@@ -208,8 +207,12 @@ fn handle_key_press(st: &mut WaylandState, kp: KeyPress) {
 
 /// Apply one [`ImeEvent`] to `(app, view.ime)`.
 pub fn handle_ime_event(st: &mut WaylandState, event: &ImeEvent) {
-    st.view.ime = core_app::apply_ime(&mut st.app, &st.view.ime, event);
-    st.dirty = true;
+    let next = core_app::apply_ime(&mut st.app, &st.view.ime, event);
+    let committed = matches!(event, ImeEvent::Commit(s) if !s.is_empty());
+    if next != st.view.ime || committed {
+        st.view.ime = next;
+        st.dirty = true;
+    }
 }
 
 /// Handle a keyboard focus transition while enforcing IME composition safety.

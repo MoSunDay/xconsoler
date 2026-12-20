@@ -159,6 +159,9 @@ pub enum PointerEvent {
     Scroll {
         delta_x: f32,
         delta_y: f32,
+        /// `true` for discrete mouse-wheel line detents, `false` for continuous
+        /// touchpad/trackpad pixel deltas.
+        discrete: bool,
         x: f32,
         y: f32,
     },
@@ -229,6 +232,7 @@ mod tests {
             InputEvent::Pointer(PointerEvent::Scroll {
                 delta_x: 0.0,
                 delta_y: -1.0,
+                discrete: true,
                 x: 10.0,
                 y: 40.0,
             }),

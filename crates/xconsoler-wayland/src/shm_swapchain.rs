@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::shm::raw::RawPool;
+use smithay_client_toolkit::shm::Shm;
 use wayland_client::protocol::{wl_buffer, wl_region, wl_shm, wl_surface};
 use wayland_client::{Dispatch, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -71,6 +72,7 @@ pub(crate) fn ensure_double_slots<D>(
     slots: &mut Vec<BufferSlot>,
     attached: &mut usize,
     layout: ShmLayout,
+    shm: &Shm,
     qh: &QueueHandle<D>,
 ) -> Result<(), String>
 where
@@ -80,10 +82,11 @@ where
         return Ok(());
     }
     destroy_slots(slots, attached);
-    if pool.len() < layout.pool_bytes {
-        pool.resize(layout.pool_bytes)
-            .map_err(|e| format!("wl_shm resize: {e}"))?;
-    }
+    // Replace the backing RawPool on every geometry change so a compositor
+    // still reading the previous frame never sees overwritten pixels, and
+    // peak SHM memory (e.g. from `/settings`) is immediately reclaimed.
+    *pool = RawPool::new(layout.pool_bytes, shm)
+        .map_err(|e| format!("wl_shm pool alloc: {e}"))?;
     for i in 0..2 {
         let offset = i * layout.frame_bytes;
         let free = Arc::new(AtomicBool::new(true));

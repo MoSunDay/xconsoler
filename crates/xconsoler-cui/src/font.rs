@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{
     point, Font as _, FontRef, GlyphId, Outline, OutlineCurve, PxScaleFactor, ScaleFont as _,
@@ -28,6 +28,20 @@ struct LoadedFace {
     // Drop order: `font` borrows `_data`, so `font` must be declared first.
     font: FontRef<'static>,
     _data: Arc<Vec<u8>>,
+}
+
+/// Lazily loaded font face shared across `Mono` and `Ui` roles via `OnceLock`.
+/// Heavy multi-face CJK `.ttc` collections (19–50 MB) stay unloaded until a
+/// character misses the lightweight primary face.
+struct LazyFace {
+    path: PathBuf,
+    slot: Arc<OnceLock<Option<LoadedFace>>>,
+}
+
+fn get_face(face: &LazyFace) -> Option<&LoadedFace> {
+    face.slot
+        .get_or_init(|| load_best_face_from_path(&face.path))
+        .as_ref()
 }
 
 fn load_face(data: Arc<Vec<u8>>, index: u32) -> Option<LoadedFace> {
@@ -85,8 +99,8 @@ pub struct ShapedLine {
 
 /// Pure-Rust font fallback stack with split advance + bitmap caches.
 pub struct CuiFontStack {
-    mono_faces: Vec<LoadedFace>,
-    ui_faces: Vec<LoadedFace>,
+    mono_faces: Vec<LazyFace>,
+    ui_faces: Vec<LazyFace>,
     advances: RefCell<HashMap<GlyphCacheKey, f32>>,
     cache: RefCell<HashMap<GlyphCacheKey, CachedGlyph>>,
 }
@@ -100,15 +114,15 @@ pub fn load_system_fonts() -> CuiFontStack {
     from_font_paths(&mono_refs, &ui_refs)
 }
 
-/// Build a [`CuiFontStack`] from explicit font paths, sharing one backing
-/// `Arc<Vec<u8>>` per unique path across both `Mono` and `Ui` roles.
+/// Build a [`CuiFontStack`] from explicit font paths, sharing one lazy
+/// [`OnceLock`] face slot per unique path across both `Mono` and `Ui` roles.
 pub fn from_font_paths(mono_paths: &[&Path], ui_paths: &[&Path]) -> CuiFontStack {
-    let mut file_cache: HashMap<PathBuf, (Arc<Vec<u8>>, Vec<u32>)> = HashMap::new();
-    let mono_faces = load_faces_dedup(mono_paths, &mut file_cache);
+    let mut slots: HashMap<PathBuf, Arc<OnceLock<Option<LoadedFace>>>> = HashMap::new();
+    let mono_faces = build_lazy_faces(mono_paths, &mut slots);
     let ui_faces = if ui_paths.is_empty() {
-        load_faces_dedup(mono_paths, &mut file_cache)
+        build_lazy_faces(mono_paths, &mut slots)
     } else {
-        load_faces_dedup(ui_paths, &mut file_cache)
+        build_lazy_faces(ui_paths, &mut slots)
     };
     CuiFontStack {
         mono_faces,
@@ -180,10 +194,26 @@ pub(crate) fn for_each_raster_glyph(
         return;
     }
     let px = px.max(1);
+    let role_ui = matches!(role, FontRole::Ui);
     let (ascent_px, _) = line_metrics(faces_for(stack, role), px);
     let mut pen_x = 0.0_f32;
     for ch in text.chars() {
-        let g = lookup_glyph(stack, role, ch, px);
+        let key = GlyphCacheKey { role_ui, ch, px };
+        let mut hit_adv = None;
+        {
+            let cache = stack.cache.borrow();
+            if let Some(g) = cache.get(&key) {
+                if g.w > 0 && g.h > 0 {
+                    f(pen_x.round() as i32 + g.dx, ascent_px + g.dy, g);
+                }
+                hit_adv = Some(g.advance);
+            }
+        }
+        if let Some(adv) = hit_adv {
+            pen_x += adv;
+            continue;
+        }
+        let g = rasterize_and_cache(stack, role, key);
         if g.w > 0 && g.h > 0 {
             f(pen_x.round() as i32 + g.dx, ascent_px + g.dy, &g);
         }
@@ -257,16 +287,16 @@ pub fn x_to_char_index(
     text.chars().count()
 }
 
-fn faces_for(stack: &CuiFontStack, role: FontRole) -> &[LoadedFace] {
+fn faces_for(stack: &CuiFontStack, role: FontRole) -> &[LazyFace] {
     match role {
         FontRole::Mono => &stack.mono_faces,
         FontRole::Ui => &stack.ui_faces,
     }
 }
 
-fn line_metrics(faces: &[LoadedFace], px: u32) -> (i32, i32) {
+fn line_metrics(faces: &[LazyFace], px: u32) -> (i32, i32) {
     let px_f = px as f32;
-    match faces.first() {
+    match faces.iter().find_map(get_face) {
         Some(face) => {
             let scaled = face.font.as_scaled(em_to_ab_scale(&face.font, px_f));
             (
@@ -276,6 +306,17 @@ fn line_metrics(faces: &[LoadedFace], px: u32) -> (i32, i32) {
         }
         None => ((px_f * 0.8).round() as i32, (px_f * 0.2).round() as i32),
     }
+}
+
+fn insert_advance(stack: &CuiFontStack, key: GlyphCacheKey, adv: f32) {
+    let mut cache = stack.advances.borrow_mut();
+    if cache.len() >= MAX_CACHED_ADVANCES {
+        cache.retain(|k, _| k.ch.is_ascii());
+        if cache.len() >= MAX_CACHED_ADVANCES / 2 {
+            cache.clear();
+        }
+    }
+    cache.insert(key, adv);
 }
 
 fn lookup_advance(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> f32 {
@@ -291,19 +332,17 @@ fn lookup_advance(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> f3
     let px_f = px as f32;
     let adv = faces
         .iter()
-        .find_map(|face| {
+        .find_map(|lf| {
+            let face = get_face(lf)?;
             let id = face.font.glyph_id(ch);
-            (id.0 != 0).then(|| face.font.as_scaled(em_to_ab_scale(&face.font, px_f)).h_advance(id))
+            (id.0 != 0)
+                .then(|| face.font.as_scaled(em_to_ab_scale(&face.font, px_f)).h_advance(id))
         })
         .unwrap_or_else(|| {
             let w = (px_f * 0.65).round().max(4.0);
             w + 2.0
         });
-    let mut cache = stack.advances.borrow_mut();
-    if cache.len() >= MAX_CACHED_ADVANCES {
-        cache.retain(|k, _| k.ch.is_ascii());
-    }
-    cache.insert(key, adv);
+    insert_advance(stack, key, adv);
     adv
 }
 
@@ -316,20 +355,29 @@ fn lookup_glyph(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> Cach
     if let Some(hit) = stack.cache.borrow().get(&key) {
         return hit.clone();
     }
-    let built = rasterize_char(faces_for(stack, role), ch, px);
-    let mut cache = stack.cache.borrow_mut();
-    if cache.len() >= MAX_CACHED_GLYPHS {
-        cache.retain(|k, _| k.ch.is_ascii());
+    rasterize_and_cache(stack, role, key)
+}
+
+fn rasterize_and_cache(stack: &CuiFontStack, role: FontRole, key: GlyphCacheKey) -> CachedGlyph {
+    let built = rasterize_char(faces_for(stack, role), key.ch, key.px);
+    {
+        let mut cache = stack.cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_GLYPHS {
+            cache.retain(|k, _| k.ch.is_ascii());
+            if cache.len() >= MAX_CACHED_GLYPHS / 2 {
+                cache.clear();
+            }
+        }
+        cache.insert(key, built.clone());
     }
-    cache.insert(key, built.clone());
-    drop(cache);
-    stack.advances.borrow_mut().insert(key, built.advance);
+    insert_advance(stack, key, built.advance);
     built
 }
 
-fn rasterize_char(faces: &[LoadedFace], ch: char, px: u32) -> CachedGlyph {
+fn rasterize_char(faces: &[LazyFace], ch: char, px: u32) -> CachedGlyph {
     let px_f = px as f32;
-    let hit = faces.iter().find_map(|face| {
+    let hit = faces.iter().find_map(|lf| {
+        let face = get_face(lf)?;
         let id = face.font.glyph_id(ch);
         (id.0 != 0).then_some((&face.font, id))
     });
@@ -427,10 +475,10 @@ fn tofu_cached(px: u32) -> CachedGlyph {
     }
 }
 
-fn load_faces_dedup(
+fn build_lazy_faces(
     paths: &[&Path],
-    file_cache: &mut HashMap<PathBuf, (Arc<Vec<u8>>, Vec<u32>)>,
-) -> Vec<LoadedFace> {
+    slots: &mut HashMap<PathBuf, Arc<OnceLock<Option<LoadedFace>>>>,
+) -> Vec<LazyFace> {
     let mut faces = Vec::new();
     let mut seen_in_role: Vec<PathBuf> = Vec::new();
     for path in paths {
@@ -439,30 +487,33 @@ fn load_faces_dedup(
             continue;
         }
         seen_in_role.push(key.clone());
-
-        let entry = if let Some(cached) = file_cache.get(&key) {
-            cached
-        } else {
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            let data = Arc::new(bytes);
-            let indices = select_best_face_indices(&data);
-            file_cache.entry(key.clone()).or_insert((data, indices))
-        };
-        for &idx in &entry.1 {
-            if let Some(loaded) = load_face(Arc::clone(&entry.0), idx) {
-                faces.push(loaded);
-            }
-        }
+        let slot = Arc::clone(slots.entry(key.clone()).or_insert_with(|| Arc::new(OnceLock::new())));
+        faces.push(LazyFace { path: key, slot });
     }
     faces
 }
 
-/// Select the single best Regular/SC face index from a `.ttf`/`.otf`/`.ttc`
-/// binary so multi-face CJK collections (e.g. NotoSansCJK 10 faces / PingFang
-/// 18 faces) don't bloat face-fallback scans or RSS.
-fn select_best_face_indices(data: &Arc<Vec<u8>>) -> Vec<u32> {
+fn is_collection(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ttc") || e.eq_ignore_ascii_case("otc"))
+}
+
+fn load_best_face_from_path(path: &Path) -> Option<LoadedFace> {
+    let bytes = std::fs::read(path).ok()?;
+    let data = Arc::new(bytes);
+    let idx = if is_collection(path) {
+        select_best_face_index(&data)
+    } else {
+        0
+    };
+    load_face(data, idx)
+}
+
+/// Select the single best Regular/SC face index from a `.ttc`/`.otc`
+/// collection so multi-face CJK collections (e.g. NotoSansCJK 10 faces /
+/// PingFang 18 faces) don't bloat face-fallback scans or RSS.
+fn select_best_face_index(data: &Arc<Vec<u8>>) -> u32 {
     let mut db = Database::new();
     db.load_font_source(Source::Binary(data.clone()));
     let mut order: Vec<(u8, u16, u8, u8, u32)> = db
@@ -478,8 +529,8 @@ fn select_best_face_indices(data: &Arc<Vec<u8>>) -> Vec<u32> {
         })
         .collect();
     if order.is_empty() {
-        return vec![0];
+        return 0;
     }
     order.sort_unstable();
-    vec![order[0].4]
+    order[0].4
 }

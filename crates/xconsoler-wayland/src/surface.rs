@@ -29,7 +29,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::raw::RawPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use wayland_client::globals::GlobalList;
-use wayland_client::protocol::{wl_buffer, wl_region, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_region, wl_surface};
 use wayland_client::{Dispatch, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1,
@@ -327,23 +327,37 @@ pub fn set_blur_enabled<D>(
 }
 
 /// Rasterize `scene` into a free double-buffered `wl_shm` slot and commit it.
+///
+/// When `request_frame` is true, requests a `wl_surface::frame` vsync callback
+/// strictly after a free SHM slot is acquired (never on `PresentOutcome::Busy`).
+#[allow(clippy::too_many_arguments)]
 pub fn present_scene<D>(
     popup: &mut PopupSurface,
     compositor: &CompositorState,
+    shm: &Shm,
     scene: &CuiScene,
     fonts: &CuiFontStack,
+    request_frame: bool,
     qh: &QueueHandle<D>,
     hooks: &mut SurfaceHooks,
 ) -> Result<PresentOutcome, String>
 where
     D: Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>>
+        + Dispatch<wl_callback::WlCallback, wl_surface::WlSurface>
         + Dispatch<ExtBackgroundEffectSurfaceV1, ()>
         + Dispatch<wl_region::WlRegion, ()>
         + 'static,
 {
     resize_logical(popup, compositor, scene.logical_w, scene.logical_h, qh, hooks);
     let layout = compute_shm_layout(popup.logical_size.0, popup.logical_size.1, popup.scale);
-    ensure_double_slots(&mut popup.pool, &mut popup.slots, &mut popup.attached, layout, qh)?;
+    ensure_double_slots(
+        &mut popup.pool,
+        &mut popup.slots,
+        &mut popup.attached,
+        layout,
+        shm,
+        qh,
+    )?;
 
     let free_flags: Vec<bool> = popup
         .slots
@@ -364,6 +378,9 @@ where
     popup
         .surface
         .damage_buffer(0, 0, layout.physical_w as i32, layout.physical_h as i32);
+    if request_frame {
+        popup.surface.frame(qh, popup.surface.clone());
+    }
     popup.surface.commit();
     popup.attached = idx;
     Ok(PresentOutcome::Committed {

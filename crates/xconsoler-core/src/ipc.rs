@@ -5,7 +5,7 @@
 //! `settings` intents plus an optional activation token, with automatic stale
 //! socket recovery.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -220,14 +220,16 @@ fn send_request(stream: &mut UnixStream, request: &IpcRequest) -> Result<(), Str
 }
 
 /// Read one framed [`IpcRequest`] from an accepted peer stream with a tight
-/// local-socket read timeout so slow or misbehaving peers never stall the UI.
+/// local-socket read timeout and bounded line read so slow or misbehaving
+/// peers never stall the UI.
 pub fn read_request(stream: &mut UnixStream) -> Result<IpcRequest, String> {
     stream
         .set_read_timeout(Some(Duration::from_millis(30)))
         .map_err(|e| format!("read timeout: {e}"))?;
     let mut buf = String::new();
-    stream
-        .read_to_string(&mut buf)
+    let mut reader = BufReader::new(stream.take(512));
+    reader
+        .read_line(&mut buf)
         .map_err(|e| format!("forward read: {e}"))?;
     decode(&buf)
 }

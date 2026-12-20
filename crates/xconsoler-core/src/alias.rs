@@ -188,9 +188,9 @@ pub fn defaults() -> Vec<AliasDef> {
 
 /// Resolve a token (full name or trigger) to a definition, case-insensitively.
 pub fn resolve<'a>(defs: &'a [AliasDef], token: &str) -> Option<&'a AliasDef> {
-    let token = token.to_lowercase();
     defs.iter().find(|d| {
-        d.name.to_lowercase() == token || d.triggers.iter().any(|s| s.to_lowercase() == token)
+        d.name.eq_ignore_ascii_case(token)
+            || d.triggers.iter().any(|s| s.eq_ignore_ascii_case(token))
     })
 }
 

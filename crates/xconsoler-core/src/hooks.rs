@@ -6,6 +6,7 @@
 //! their own `desktop-entry` / `launch-core` / `xdg-activation-v1` closures
 //! without touching core ranking or state logic.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -102,53 +103,55 @@ pub fn build_app_meta(
     no_display: bool,
 ) -> AppCandidateMeta {
     let mut keys = Vec::new();
+    let mut key_seen = HashSet::new();
     let mut pinyin_initials = Vec::new();
+    let mut py_seen = HashSet::new();
     let lower_id = id.to_lowercase();
-    push_key(&mut keys, lower_id.clone());
+    push_key(&mut keys, &mut key_seen, lower_id.clone());
     for seg in lower_id.split('.').map(str::trim).filter(|s| !s.is_empty()) {
-        push_key(&mut keys, seg.to_string());
+        push_key(&mut keys, &mut key_seen, seg.to_string());
     }
     for label in std::iter::once(name.as_str()).chain(generic_name.as_deref()) {
         let lower = label.to_lowercase();
-        push_key(&mut keys, lower.clone());
+        push_key(&mut keys, &mut key_seen, lower.clone());
         let compact: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
-        push_key(&mut keys, compact);
+        push_key(&mut keys, &mut key_seen, compact);
         for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-            push_key(&mut keys, word.to_string());
+            push_key(&mut keys, &mut key_seen, word.to_string());
             for ac in pinyin::acronyms(word) {
-                push_key(&mut keys, ac.clone());
-                if !pinyin_initials.contains(&ac) {
+                push_key(&mut keys, &mut key_seen, ac.clone());
+                if py_seen.insert(ac.clone()) {
                     pinyin_initials.push(ac);
                 }
             }
         }
         for ac in pinyin::acronyms(&lower) {
-            push_key(&mut keys, ac.clone());
-            if !pinyin_initials.contains(&ac) {
+            push_key(&mut keys, &mut key_seen, ac.clone());
+            if py_seen.insert(ac.clone()) {
                 pinyin_initials.push(ac);
             }
         }
     }
     if let Some(exec) = exec_hint.as_deref() {
         if let Some(base) = Path::new(exec).file_name() {
-            push_key(&mut keys, base.to_string_lossy().to_lowercase());
+            push_key(&mut keys, &mut key_seen, base.to_string_lossy().to_lowercase());
         }
     }
     for kw in &keywords {
         let lower = kw.to_lowercase();
-        push_key(&mut keys, lower.clone());
+        push_key(&mut keys, &mut key_seen, lower.clone());
         for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-            push_key(&mut keys, word.to_string());
+            push_key(&mut keys, &mut key_seen, word.to_string());
             for ac in pinyin::acronyms(word) {
-                push_key(&mut keys, ac.clone());
-                if !pinyin_initials.contains(&ac) {
+                push_key(&mut keys, &mut key_seen, ac.clone());
+                if py_seen.insert(ac.clone()) {
                     pinyin_initials.push(ac);
                 }
             }
         }
         for ac in pinyin::acronyms(&lower) {
-            push_key(&mut keys, ac.clone());
-            if !pinyin_initials.contains(&ac) {
+            push_key(&mut keys, &mut key_seen, ac.clone());
+            if py_seen.insert(ac.clone()) {
                 pinyin_initials.push(ac);
             }
         }
@@ -167,11 +170,13 @@ pub fn build_app_meta(
     }
 }
 
-fn push_key(keys: &mut Vec<String>, candidate: String) {
-    if candidate.chars().count() < 2 || keys.contains(&candidate) {
+fn push_key(keys: &mut Vec<String>, seen: &mut HashSet<String>, candidate: String) {
+    if candidate.chars().count() < 2 {
         return;
     }
-    keys.push(candidate);
+    if seen.insert(candidate.clone()) {
+        keys.push(candidate);
+    }
 }
 
 fn map_launch_outcome(out: Outcome) -> ExecOutcome {

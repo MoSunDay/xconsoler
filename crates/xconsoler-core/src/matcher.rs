@@ -196,17 +196,19 @@ fn dedup_by_value(
                                 seen_apps.insert(target.clone());
                                 let ascii = target.is_ascii();
                                 for meta in apps {
-                                    let eq = |s: &str| {
-                                        if ascii && s.is_ascii() {
-                                            s.eq_ignore_ascii_case(&target)
-                                        } else {
-                                            s.to_lowercase() == target
-                                        }
+                                    let matched = if ascii {
+                                        meta.name.eq_ignore_ascii_case(&target)
+                                            || meta.id.eq_ignore_ascii_case(&target)
+                                            || meta
+                                                .exec_hint
+                                                .as_deref()
+                                                .is_some_and(|e| e.eq_ignore_ascii_case(&target))
+                                            || meta.keys.iter().any(|k| k == &target)
+                                    } else {
+                                        meta.keys.iter().any(|k| k == &target)
+                                            || meta.name.to_lowercase() == target
                                     };
-                                    if eq(&meta.name)
-                                        || eq(&meta.id)
-                                        || meta.exec_hint.as_deref().is_some_and(eq)
-                                    {
+                                    if matched {
                                         seen_apps.insert(meta.name.to_lowercase());
                                         seen_apps.insert(meta.id.to_lowercase());
                                         seen_apps.insert(meta.source.clone());
@@ -273,6 +275,7 @@ fn recent_history(store: &Store, limit: usize) -> Vec<Candidate> {
 /// History entries fuzzy-matching `query` on `"<entry label> <input>"`, in
 /// store order (newest first). No score sort: recency is the whole point.
 fn history_hits(store: &Store, aliases: &[AliasDef], query: &str) -> Vec<Candidate> {
+    let mut haystack = String::with_capacity(64);
     store
         .history
         .iter()
@@ -282,7 +285,11 @@ fn history_hits(store: &Store, aliases: &[AliasDef], query: &str) -> Vec<Candida
                 Some(def) => alias::entry_label(def),
                 None => entry.alias.as_str(),
             };
-            fuzzy::score(query, &format!("{} {}", label, entry.input())).is_some()
+            haystack.clear();
+            haystack.push_str(label);
+            haystack.push(' ');
+            haystack.push_str(&entry.input());
+            fuzzy::score(query, &haystack).is_some()
         })
         .map(|(idx, _)| Candidate::History { idx })
         .collect()

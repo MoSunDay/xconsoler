@@ -178,11 +178,23 @@ pub fn compute_settings_metrics(
     max_h: u32,
     theme: &CuiTheme,
 ) -> SettingsMetrics {
+    let total_rows = settings::rows(aliases, st.expanded).len();
+    compute_settings_metrics_for_rows(st, total_rows, max_w, max_h, theme)
+}
+
+/// Compute `/settings` layout geometry using a precomputed `total_rows` count
+/// so callers avoid rebuilding `settings::rows` multiple times per frame.
+pub fn compute_settings_metrics_for_rows(
+    st: &Settings,
+    total_rows: usize,
+    max_w: u32,
+    max_h: u32,
+    theme: &CuiTheme,
+) -> SettingsMetrics {
     let t = theme.typo;
     let logical_w = clamp_width(t.settings_width, max_w);
     let inner_w = logical_w.saturating_sub(t.pad_x * 2);
 
-    let total_rows = settings::rows(aliases, st.expanded).len();
     let header_h = (t.prompt_h * 4 / 5).max(36);
     let table_header_h = t.section_h;
     let footer_h = if st.form.is_some() {

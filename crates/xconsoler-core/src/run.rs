@@ -92,6 +92,20 @@ pub fn execute_with_hooks(
         }
     } else if exec::uses_native_app(&def, platform) && payload.trim().contains("://") {
         (hooks.open_url)(payload.trim())
+    } else if exec::uses_native_app(&def, platform) {
+        let query = payload.trim();
+        let matched = app.apps.iter().find(|meta| {
+            meta.name.eq_ignore_ascii_case(query)
+                || meta.id.eq_ignore_ascii_case(query)
+                || meta
+                    .exec_hint
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(query))
+        });
+        match matched {
+            Some(meta) => (hooks.launch_app)(meta, activation_token),
+            None => exec::run_alias(&def, &payload, platform),
+        }
     } else {
         exec::run_alias(&def, &payload, platform)
     };

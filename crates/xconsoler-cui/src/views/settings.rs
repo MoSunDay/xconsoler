@@ -32,6 +32,7 @@ const LIST_HINTS: [(&str, &str); 9] = [
 ];
 
 /// Paint the full self-drawn CUI `/settings` screen into `scene`.
+#[allow(dead_code)]
 pub fn paint_settings(
     scene: &mut CuiScene,
     st: &Settings,
@@ -41,8 +42,24 @@ pub fn paint_settings(
     fonts: &CuiFontStack,
     theme: &CuiTheme,
 ) {
-    paint_header(scene, st, aliases.len(), view, metrics.header_rect, fonts, theme);
     let all_rows = settings::rows(aliases, st.expanded);
+    paint_settings_with_rows(scene, st, aliases, &all_rows, view, metrics, fonts, theme);
+}
+
+/// Paint `/settings` using a precomputed `all_rows` slice so callers avoid
+/// rebuilding `settings::rows` multiple times per frame.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_settings_with_rows(
+    scene: &mut CuiScene,
+    st: &Settings,
+    aliases: &[AliasDef],
+    all_rows: &[Row],
+    view: &CuiViewState,
+    metrics: &SettingsMetrics,
+    fonts: &CuiFontStack,
+    theme: &CuiTheme,
+) {
+    paint_header(scene, st, aliases.len(), view, metrics.header_rect, fonts, theme);
     let has_scroll = all_rows.len() > metrics.visible_rows;
     let row_w = if has_scroll {
         metrics.table_body_rect.w.saturating_sub(SCROLLBAR_W + 2)
@@ -54,7 +71,7 @@ pub fn paint_settings(
 
     let start = scroll_window(all_rows.len(), metrics.visible_rows, st.cursor, view.scroll_offset);
     paint_table_rows(
-        scene, st, aliases, &all_rows, start, metrics, row_w, &cols, view, fonts, theme,
+        scene, st, aliases, all_rows, start, metrics, row_w, &cols, view, fonts, theme,
     );
     if has_scroll {
         paint_scrollbar(
@@ -79,7 +96,7 @@ pub fn paint_settings(
         });
         match st.form.as_ref() {
             Some(form) => paint_form_panel(scene, form, view, footer, fonts, theme),
-            None => paint_list_footer(scene, st, aliases, footer, fonts, theme),
+            None => paint_list_footer(scene, st, aliases, all_rows, footer, fonts, theme),
         }
     }
 }
@@ -198,10 +215,12 @@ fn paint_table_header(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_list_footer(
     scene: &mut CuiScene,
     st: &Settings,
     aliases: &[AliasDef],
+    all_rows: &[Row],
     rect: Rect,
     fonts: &CuiFontStack,
     theme: &CuiTheme,
@@ -229,7 +248,7 @@ fn paint_list_footer(
         let txt = font::elide_to_px(fonts, msg, sz, FontRole::Mono, top_band.w.saturating_sub(mw));
         push_text(&mut scene.ops, top_band.x + mw as i32, ty, txt, sz, if *ok { p.ok } else { p.text }, FontRole::Mono);
     } else {
-        let summary = selection_summary(st, aliases);
+        let summary = selection_summary(st, aliases, all_rows);
         let txt = font::elide_to_px(fonts, &summary, sz, FontRole::Mono, top_band.w);
         push_text(&mut scene.ops, top_band.x, ty, txt, sz, p.text_muted, FontRole::Mono);
     }
@@ -251,8 +270,7 @@ fn paint_list_footer(
     }
 }
 
-fn selection_summary(st: &Settings, aliases: &[AliasDef]) -> String {
-    let all = settings::rows(aliases, st.expanded);
+fn selection_summary(st: &Settings, aliases: &[AliasDef], all: &[Row]) -> String {
     let alias_idx = match all.get(st.cursor) {
         Some(Row::Alias { idx }) => Some(*idx),
         Some(Row::Trigger { alias, .. }) | Some(Row::Shortcut { alias, .. }) => Some(*alias),

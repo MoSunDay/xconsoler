@@ -79,6 +79,13 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+struct IndexedFont {
+    norm: String,
+    penalty: usize,
+    name: String,
+    path: PathBuf,
+}
+
 /// Scan `dirs` and pick a minimal, high-coverage set of fonts: at most
 /// 1 primary font + 1 CJK fallback + 1 symbol fallback per role, keeping
 /// cold-start file I/O and resident memory minimal.
@@ -118,7 +125,7 @@ fn push_unique(dst: &mut Vec<PathBuf>, path: Option<&PathBuf>) {
     }
 }
 
-fn walk_fonts(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+fn walk_fonts(dir: &Path, depth: u8, out: &mut Vec<IndexedFont>) {
     if depth > 4 {
         return;
     }
@@ -127,42 +134,49 @@ fn walk_fonts(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     };
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+            .unwrap_or(false);
+        if is_dir {
             walk_fonts(&path, depth + 1, out);
         } else if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| FONT_EXTS.iter().any(|ok| ok.eq_ignore_ascii_case(e)))
         {
-            out.push(path);
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                let norm: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let penalty = WEIGHT_PENALTIES.iter().filter(|m| name.contains(*m)).count();
+                out.push(IndexedFont {
+                    norm,
+                    penalty,
+                    name: name.to_string(),
+                    path,
+                });
+            }
         }
     }
 }
 
-fn pick_first_tier(files: &[PathBuf], tiers: &[&str]) -> Option<PathBuf> {
+fn pick_first_tier(files: &[IndexedFont], tiers: &[&str]) -> Option<PathBuf> {
     for tier in tiers {
         let tier_low = tier.to_ascii_lowercase();
-        let mut best: Option<(usize, String, PathBuf)> = None;
+        let mut best: Option<&IndexedFont> = None;
         for f in files {
-            let Some(name) = f.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let norm: String = name
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if !norm.contains(&tier_low) {
+            if !f.norm.contains(&tier_low) {
                 continue;
             }
-            let penalty = WEIGHT_PENALTIES.iter().filter(|m| name.contains(*m)).count();
-            let cand = (penalty, name.to_string(), f.clone());
-            if best.as_ref().is_none_or(|b| cand < *b) {
-                best = Some(cand);
+            if best.is_none_or(|b| (f.penalty, &f.name) < (b.penalty, &b.name)) {
+                best = Some(f);
             }
         }
-        if let Some((_, _, path)) = best {
-            return Some(path);
+        if let Some(found) = best {
+            return Some(found.path.clone());
         }
     }
     None

@@ -22,7 +22,7 @@ use xconsoler_cui::{
     measure_window_size,
 };
 
-use crate::keys::{translate_winit_key, DesktopKeyAction};
+use crate::keys::{is_repeatable_action, translate_winit_key, DesktopKeyAction};
 use crate::runner::{
     position_top_centered, request_redraw_if_dirty, spawn_async_execute,
     sync_window_geometry_and_paint, DesktopEvent, HostState,
@@ -157,9 +157,11 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 self.dirty = true;
                 request_redraw_if_dirty(self);
             }
-            WindowEvent::Resized(PhysicalSize { .. }) => {
-                if let Some(win) = self.window.as_ref() {
-                    win.request_redraw();
+            WindowEvent::Resized(PhysicalSize { width, height }) => {
+                if self.dirty || self.last_surface_size != (width, height) {
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -199,9 +201,13 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     Ime::Enabled => None,
                 };
                 if let Some(ev) = mapped {
-                    self.view.ime = core_app::apply_ime(&mut self.app, &self.view.ime, &ev);
-                    self.dirty = true;
-                    request_redraw_if_dirty(self);
+                    let next = core_app::apply_ime(&mut self.app, &self.view.ime, &ev);
+                    let committed = matches!(&ev, ImeEvent::Commit(s) if !s.is_empty());
+                    if next != self.view.ime || committed {
+                        self.view.ime = next;
+                        self.dirty = true;
+                        request_redraw_if_dirty(self);
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -212,6 +218,9 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     event.text.as_deref(),
                     self.modifiers,
                 ) {
+                    if event.repeat && !is_repeatable_action(act) {
+                        return;
+                    }
                     match act {
                         DesktopKeyAction::Paste => {
                             if !self.paste_in_flight {
@@ -316,9 +325,11 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 request_redraw_if_dirty(self);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y as f32),
+                let (dy, discrete) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (-y, true),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        (-(p.y as f32 / self.scale.max(1.0) as f32), false)
+                    }
                 };
                 let (x, y) = self.cursor_logical;
                 let out = apply_pointer(
@@ -330,6 +341,7 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     PointerEvent::Scroll {
                         delta_x: 0.0,
                         delta_y: dy,
+                        discrete,
                         x,
                         y,
                     },
