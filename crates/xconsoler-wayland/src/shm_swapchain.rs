@@ -1,7 +1,7 @@
 //! Double-buffered `wl_shm` `Argb8888` swapchain layout, slot allocation,
 //! release-safe slot picking, and `ext_background_effect_v1` blur syncing.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use smithay_client_toolkit::compositor::CompositorState;
@@ -20,6 +20,8 @@ pub struct BufferSlot {
     pub free: Arc<AtomicBool>,
     pub offset: usize,
     pub byte_len: usize,
+    pub physical_w: u32,
+    pub physical_h: u32,
 }
 
 /// Pure layout geometry for a double-buffered `Argb8888` SHM pool.
@@ -60,37 +62,106 @@ pub fn pick_free_slot(slots_free: &[bool], attached: usize) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-pub(crate) fn destroy_slots(slots: &mut Vec<BufferSlot>, attached: &mut usize) {
-    for slot in slots.drain(..) {
-        slot.buffer.destroy();
+/// Destroy any retired `wl_buffer`s that the compositor has released.
+pub(crate) fn reap_retired(retired: &mut Vec<(wl_buffer::WlBuffer, Arc<AtomicBool>)>) {
+    retired.retain(|(buf, free)| {
+        if free.load(Ordering::SeqCst) {
+            buf.destroy();
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// Move slots into `retired` (destroying already-free buffers immediately and
+/// keeping compositor-held buffers alive until `wl_buffer.release` fires).
+pub(crate) fn retire_halves(
+    halves: &mut [Option<BufferSlot>; 2],
+    retired: &mut Vec<(wl_buffer::WlBuffer, Arc<AtomicBool>)>,
+    attached: &mut usize,
+) {
+    for slot in halves.iter_mut().filter_map(Option::take) {
+        if slot.free.load(Ordering::SeqCst) {
+            slot.buffer.destroy();
+        } else {
+            retired.push((slot.buffer, slot.free));
+        }
     }
     *attached = usize::MAX;
 }
 
-pub(crate) fn ensure_double_slots<D>(
-    pool: &mut RawPool,
-    slots: &mut Vec<BufferSlot>,
+/// Force-destroy all active and retired buffers on final surface teardown.
+pub(crate) fn destroy_all_slots(
+    halves: &mut [Option<BufferSlot>; 2],
+    retired: &mut Vec<(wl_buffer::WlBuffer, Arc<AtomicBool>)>,
+    attached: &mut usize,
+) {
+    for slot in halves.iter_mut().filter_map(Option::take) {
+        slot.buffer.destroy();
+    }
+    for (buf, _) in retired.drain(..) {
+        buf.destroy();
+    }
+    *attached = usize::MAX;
+}
+
+/// Acquire a free disjoint SHM half for `layout`, reusing the high-water-mark
+/// `RawPool` across candidate-count height changes without `memfd_create` /
+/// kernel minor page faults or touching the compositor's active half.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_half_slot<D>(
+    pool: &mut Option<RawPool>,
+    slot_capacity: &mut usize,
+    halves: &mut [Option<BufferSlot>; 2],
+    retired: &mut Vec<(wl_buffer::WlBuffer, Arc<AtomicBool>)>,
     attached: &mut usize,
     layout: ShmLayout,
+    scale: u32,
     shm: &Shm,
     qh: &QueueHandle<D>,
-) -> Result<(), String>
+) -> Result<Option<usize>, String>
 where
     D: Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> + 'static,
 {
-    if slots.len() == 2 && slots[0].byte_len == layout.frame_bytes {
-        return Ok(());
+    reap_retired(retired);
+
+    // Pre-size each disjoint half at least to a full launcher bar at current
+    // HiDPI scale so typing never reallocates RawPool.
+    let min_bar_cap = compute_shm_layout(720, 560, scale).frame_bytes;
+    if pool.is_none() || layout.frame_bytes > *slot_capacity {
+        let new_cap = layout.frame_bytes.max(min_bar_cap).max(4096);
+        retire_halves(halves, retired, attached);
+        let fresh = RawPool::new(new_cap.saturating_mul(2), shm)
+            .map_err(|e| format!("wl_shm pool alloc: {e}"))?;
+        *pool = Some(fresh);
+        *slot_capacity = new_cap;
     }
-    destroy_slots(slots, attached);
-    // Replace the backing RawPool on every geometry change so a compositor
-    // still reading the previous frame never sees overwritten pixels, and
-    // peak SHM memory (e.g. from `/settings`) is immediately reclaimed.
-    *pool = RawPool::new(layout.pool_bytes, shm)
-        .map_err(|e| format!("wl_shm pool alloc: {e}"))?;
-    for i in 0..2 {
-        let offset = i * layout.frame_bytes;
+
+    let free_flags = [
+        halves[0]
+            .as_ref()
+            .is_none_or(|s| s.free.load(Ordering::SeqCst)),
+        halves[1]
+            .as_ref()
+            .is_none_or(|s| s.free.load(Ordering::SeqCst)),
+    ];
+    let Some(idx) = pick_free_slot(&free_flags, *attached) else {
+        return Ok(None);
+    };
+
+    let needs_buf = halves[idx].as_ref().is_none_or(|s| {
+        s.physical_w != layout.physical_w || s.physical_h != layout.physical_h
+    });
+    if needs_buf {
+        if let Some(old) = halves[idx].take() {
+            // Guaranteed free by `free_flags[idx]`, so destroy is spec-legal.
+            old.buffer.destroy();
+        }
+        let offset = idx * (*slot_capacity);
         let free = Arc::new(AtomicBool::new(true));
-        let buffer = pool.create_buffer(
+        let raw_pool = pool.as_mut().expect("pool initialized above");
+        let buffer = raw_pool.create_buffer(
             offset as i32,
             layout.physical_w as i32,
             layout.physical_h as i32,
@@ -99,14 +170,16 @@ where
             Arc::clone(&free),
             qh,
         );
-        slots.push(BufferSlot {
+        halves[idx] = Some(BufferSlot {
             buffer,
             free,
             offset,
             byte_len: layout.frame_bytes,
+            physical_w: layout.physical_w,
+            physical_h: layout.physical_h,
         });
     }
-    Ok(())
+    Ok(Some(idx))
 }
 
 pub(crate) fn sync_surface_blur<D>(

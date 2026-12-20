@@ -85,7 +85,13 @@ fn run_loop(
     let hooks = hooks::standalone_hooks(pf);
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let mut app: App = state::new(storage::load(path), summon);
-    state::refresh_apps(&mut app, &hooks);
+    let (apps_tx, apps_rx) = std::sync::mpsc::channel();
+    {
+        let list_apps = hooks.list_apps.clone();
+        std::thread::spawn(move || {
+            let _ = apps_tx.send(list_apps());
+        });
+    }
     if let Some(k) = wake_override {
         app.wake = k;
     }
@@ -118,6 +124,17 @@ fn run_loop(
     let mut dirty = true;
 
     loop {
+        if let Ok(apps) = apps_rx.try_recv() {
+            if !apps.is_empty() {
+                state::set_apps(&mut app, apps);
+                if matches!(app.mode, Mode::Normal)
+                    && app.palette.is_none()
+                    && !app.input.trim().is_empty()
+                {
+                    dirty = true;
+                }
+            }
+        }
         if dirty || pending.is_some_and(|p| p.tries < fit::MAX_ASKS) {
             fit_window(&fit, &mut pending, &app, Instant::now())?;
         }
@@ -161,7 +178,6 @@ fn run_loop(
     if let Some(pane) = fit.pane.as_deref() {
         fit_tmux::restore_passthrough(pane, passthrough.as_deref());
     }
-    storage::save(path, &app.store)?;
     Ok(())
 }
 

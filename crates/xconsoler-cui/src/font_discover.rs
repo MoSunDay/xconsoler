@@ -97,19 +97,22 @@ pub fn discover_font_paths(dirs: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let cjk = pick_first_tier(&all_files, &CJK_TIERS);
     let sym = pick_first_tier(&all_files, &SYMBOL_TIERS);
 
+    // Place the lightweight symbol font BEFORE the 19–50 MB CJK `.ttc` so
+    // prompt/UI glyphs (`❯`, `↻`, `✓`, `✗`, `·`, `…`) resolve on Frame 1
+    // without triggering synchronous CJK `.ttc` loading.
     let mut mono = Vec::with_capacity(3);
     if let Some(p) = pick_first_tier(&all_files, &MONO_TIERS) {
         mono.push(p);
     }
-    push_unique(&mut mono, cjk.as_ref());
     push_unique(&mut mono, sym.as_ref());
+    push_unique(&mut mono, cjk.as_ref());
 
     let mut ui = Vec::with_capacity(3);
     if let Some(p) = pick_first_tier(&all_files, &UI_TIERS) {
         ui.push(p);
     }
-    push_unique(&mut ui, cjk.as_ref());
     push_unique(&mut ui, sym.as_ref());
+    push_unique(&mut ui, cjk.as_ref());
 
     if ui.is_empty() {
         ui = mono.clone();

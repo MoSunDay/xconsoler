@@ -52,16 +52,25 @@ fn score_app_norm(meta: &AppCandidateMeta, token: &str) -> u8 {
         return 0;
     };
     let tok_chars = token.chars().count();
-    let name_norm = normalize(&meta.name);
-    if name_norm == token {
+    let name_trimmed = meta.name.trim();
+    if name_trimmed.eq_ignore_ascii_case(token) {
         return 5;
     }
     if let Some(generic) = meta.generic_name.as_deref() {
-        if normalize(generic) == token {
+        let g = generic.trim();
+        if g.eq_ignore_ascii_case(token) || (!g.is_ascii() && normalize(g) == token) {
             return 5;
         }
     }
-    let mut best = key_score(&name_norm, token, tok_chars, first_char);
+    let mut best = if !name_trimmed.is_ascii() {
+        let name_norm = normalize(name_trimmed);
+        if name_norm == token {
+            return 5;
+        }
+        key_score(&name_norm, token, tok_chars, first_char)
+    } else {
+        0
+    };
     if best == 4 {
         return 4;
     }

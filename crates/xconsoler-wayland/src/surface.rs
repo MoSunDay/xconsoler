@@ -40,7 +40,7 @@ use xconsoler_cui::{rasterize_scene, CuiFontStack, CuiScene};
 
 pub use crate::shm_swapchain::{compute_shm_layout, pick_free_slot, BufferSlot, ShmLayout};
 use crate::shm_swapchain::{
-    clear_surface_blur, destroy_slots, ensure_double_slots, sync_surface_blur,
+    acquire_half_slot, clear_surface_blur, destroy_all_slots, sync_surface_blur,
 };
 
 /// Default logical top margin below a desktop top bar (e.g. `m0-panel` 36px + gap).
@@ -118,17 +118,22 @@ pub enum PresentOutcome {
     Busy,
 }
 
-/// Live Wayland popup surface + double-buffered `wl_shm` pool + optional blur.
+/// Live Wayland popup surface + high-water-mark disjoint double-buffered
+/// `wl_shm` pool + optional blur.
 pub struct PopupSurface {
     pub surface: wl_surface::WlSurface,
     pub shell: ShellSurface,
-    pub pool: RawPool,
-    pub slots: Vec<BufferSlot>,
+    pub pool: Option<RawPool>,
+    pub slot_capacity: usize,
+    pub halves: [Option<BufferSlot>; 2],
+    pub retired: Vec<(wl_buffer::WlBuffer, Arc<AtomicBool>)>,
     pub attached: usize,
     pub logical_size: (u32, u32),
+    pub desired_size: (u32, u32),
     pub scale: u32,
     pub configured: bool,
     pub blur_enabled: bool,
+    pub frame_cb_armed: bool,
     blur_mgr: Option<ExtBackgroundEffectManagerV1>,
     blur_surface: Option<ExtBackgroundEffectSurfaceV1>,
 }
@@ -190,6 +195,7 @@ where
             win.set_title(&config.title);
             win.set_app_id(&config.app_id);
             win.set_min_size(Some((w, h)));
+            win.set_max_size(Some((w, h)));
             win.commit();
             (ShellSurface::Window(win), None)
         }
@@ -198,8 +204,7 @@ where
         ShellSurface::Layer(l) => l.wl_surface().clone(),
         ShellSurface::Window(win) => win.wl_surface().clone(),
     };
-    let init_bytes = compute_shm_layout(w, h, 1).pool_bytes;
-    let pool = RawPool::new(init_bytes, shm).map_err(|e| format!("wl_shm pool: {e}"))?;
+    let _ = shm;
     let blur_mgr = globals
         .bind::<ExtBackgroundEffectManagerV1, D, ()>(qh, 1..=1, ())
         .ok();
@@ -207,13 +212,17 @@ where
     let mut popup = PopupSurface {
         surface,
         shell,
-        pool,
-        slots: Vec::new(),
+        pool: None,
+        slot_capacity: 0,
+        halves: [None, None],
+        retired: Vec::new(),
         attached: usize::MAX,
         logical_size: (w, h),
+        desired_size: (w, h),
         scale: 1,
         configured: false,
         blur_enabled: config.blur,
+        frame_cb_armed: false,
         blur_mgr,
         blur_surface: None,
     };
@@ -233,17 +242,26 @@ where
 }
 
 /// Record a compositor configure event (`w == 0` / `h == 0` keeps current axis).
+/// In `Overlay` mode after initial configure, ignores delayed stale configures
+/// that do not match the latest requested `desired_size` so rapid typing never
+/// ping-pongs geometry.
 pub fn apply_configure(
     popup: &mut PopupSurface,
     new_w: u32,
     new_h: u32,
     hooks: &mut SurfaceHooks,
 ) -> bool {
+    let was_configured = popup.configured;
     popup.configured = true;
     let w = if new_w == 0 { popup.logical_size.0 } else { new_w };
     let h = if new_h == 0 { popup.logical_size.1 } else { new_h };
+    if was_configured
+        && matches!(popup.shell, ShellSurface::Layer(_))
+        && (w, h) != popup.desired_size
+    {
+        return false;
+    }
     if (w, h) != popup.logical_size {
-        destroy_slots(&mut popup.slots, &mut popup.attached);
         popup.logical_size = (w, h);
         if let Some(cb) = hooks.on_resized.as_mut() {
             cb(&popup.surface, popup.logical_size, popup.scale);
@@ -253,11 +271,10 @@ pub fn apply_configure(
     false
 }
 
-/// Update integer HiDPI buffer scale (`1..=4`), invalidating stale SHM slots.
+/// Update integer HiDPI buffer scale (`1..=4`).
 pub fn apply_scale(popup: &mut PopupSurface, new_factor: i32, hooks: &mut SurfaceHooks) -> bool {
     let s = (new_factor.max(1) as u32).min(4);
     if s != popup.scale {
-        destroy_slots(&mut popup.slots, &mut popup.attached);
         popup.scale = s;
         if let Some(cb) = hooks.on_resized.as_mut() {
             cb(&popup.surface, popup.logical_size, popup.scale);
@@ -268,7 +285,7 @@ pub fn apply_scale(popup: &mut PopupSurface, new_factor: i32, hooks: &mut Surfac
 }
 
 /// Dynamically resize the surface to match a new logical `(w, h)` without
-/// tearing down the surface (smoothly adapts empty bar / list / `/settings`).
+/// tearing down the surface or reallocating the SHM pool.
 pub fn resize_logical<D>(
     popup: &mut PopupSurface,
     compositor: &CompositorState,
@@ -281,14 +298,17 @@ where
     D: Dispatch<ExtBackgroundEffectSurfaceV1, ()> + Dispatch<wl_region::WlRegion, ()> + 'static,
 {
     let target = (new_w.max(1), new_h.max(1));
+    popup.desired_size = target;
     if target == popup.logical_size {
         return false;
     }
-    destroy_slots(&mut popup.slots, &mut popup.attached);
     popup.logical_size = target;
     match &popup.shell {
         ShellSurface::Layer(l) => l.set_size(target.0, target.1),
-        ShellSurface::Window(win) => win.set_min_size(Some(target)),
+        ShellSurface::Window(win) => {
+            win.set_min_size(Some(target));
+            win.set_max_size(Some(target));
+        }
     }
     sync_surface_blur(
         popup.blur_enabled,
@@ -350,36 +370,35 @@ where
 {
     resize_logical(popup, compositor, scene.logical_w, scene.logical_h, qh, hooks);
     let layout = compute_shm_layout(popup.logical_size.0, popup.logical_size.1, popup.scale);
-    ensure_double_slots(
+    let Some(idx) = acquire_half_slot(
         &mut popup.pool,
-        &mut popup.slots,
+        &mut popup.slot_capacity,
+        &mut popup.halves,
+        &mut popup.retired,
         &mut popup.attached,
         layout,
+        popup.scale,
         shm,
         qh,
-    )?;
-
-    let free_flags: Vec<bool> = popup
-        .slots
-        .iter()
-        .map(|s| s.free.load(Ordering::SeqCst))
-        .collect();
-    let Some(idx) = pick_free_slot(&free_flags, popup.attached) else {
+    )?
+    else {
         return Ok(PresentOutcome::Busy);
     };
 
-    let (offset, byte_len) = (popup.slots[idx].offset, popup.slots[idx].byte_len);
-    let mmap = popup.pool.mmap();
+    let slot = popup.halves[idx].as_ref().expect("acquired half populated");
+    let (offset, byte_len) = (slot.offset, slot.byte_len);
+    let mmap = popup.pool.as_mut().expect("pool initialized").mmap();
     rasterize_scene(scene, fonts, popup.scale, &mut mmap[offset..offset + byte_len]);
 
-    popup.slots[idx].free.store(false, Ordering::SeqCst);
+    slot.free.store(false, Ordering::SeqCst);
     popup.surface.set_buffer_scale(popup.scale as i32);
-    popup.surface.attach(Some(&popup.slots[idx].buffer), 0, 0);
+    popup.surface.attach(Some(&slot.buffer), 0, 0);
     popup
         .surface
         .damage_buffer(0, 0, layout.physical_w as i32, layout.physical_h as i32);
-    if request_frame {
+    if request_frame && !popup.frame_cb_armed {
         popup.surface.frame(qh, popup.surface.clone());
+        popup.frame_cb_armed = true;
     }
     popup.surface.commit();
     popup.attached = idx;
@@ -394,8 +413,9 @@ pub fn destroy_popup_surface(popup: &mut PopupSurface, hooks: &mut SurfaceHooks)
     if let Some(cb) = hooks.on_destroy.as_mut() {
         cb(&popup.surface);
     }
+    popup.frame_cb_armed = false;
     clear_surface_blur(&mut popup.blur_surface);
-    destroy_slots(&mut popup.slots, &mut popup.attached);
+    destroy_all_slots(&mut popup.halves, &mut popup.retired, &mut popup.attached);
     popup.surface.attach(None, 0, 0);
     popup.surface.commit();
 }

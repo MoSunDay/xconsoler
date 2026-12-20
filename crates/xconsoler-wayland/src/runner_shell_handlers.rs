@@ -39,7 +39,7 @@ use xconsoler_core::state::Mode;
 use crate::backdrop;
 use crate::ime as wl_ime;
 use crate::runner_state::{
-    complete_pending_activation, handle_ime_event, request_quit, WaylandState,
+    clear_frame_pending, complete_pending_activation, handle_ime_event, request_quit, WaylandState,
 };
 use crate::surface;
 
@@ -54,7 +54,7 @@ impl CompositorHandler for WaylandState {
         if *surface == self.popup.surface
             && surface::apply_scale(&mut self.popup, new_factor, &mut self.surface_hooks)
         {
-            self.frame_pending = false;
+            clear_frame_pending(self);
             self.dirty = true;
         }
     }
@@ -67,7 +67,8 @@ impl CompositorHandler for WaylandState {
         _: u32,
     ) {
         if *surface == self.popup.surface {
-            self.frame_pending = false;
+            self.popup.frame_cb_armed = false;
+            clear_frame_pending(self);
         }
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -122,7 +123,7 @@ impl LayerShellHandler for WaylandState {
             &mut self.surface_hooks,
         );
         if first_cfg || resized {
-            self.frame_pending = false;
+            clear_frame_pending(self);
             self.dirty = true;
         }
     }
@@ -146,7 +147,7 @@ impl WindowHandler for WaylandState {
         let first_cfg = !self.popup.configured;
         let resized = surface::apply_configure(&mut self.popup, w, h, &mut self.surface_hooks);
         if first_cfg || resized {
-            self.frame_pending = false;
+            clear_frame_pending(self);
             self.dirty = true;
         }
     }

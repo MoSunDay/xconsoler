@@ -106,24 +106,30 @@ fn status_hint_segments(app: &App, view: &CuiViewState) -> Vec<(String, &'static
 }
 
 /// Keep the longest prefix of whole `(key, action)` segments whose combined
-/// pixel width fits inside `max_w` (never clips mid-word).
+/// pixel width fits inside `max_w` (single forward pass, zero allocations).
 fn fit_whole_segments<'a>(
     segs: &'a [(String, &'static str)],
     max_w: u32,
     sz: u32,
     fonts: &CuiFontStack,
 ) -> &'a [(String, &'static str)] {
-    let mut keep = segs.len();
-    while keep > 1 {
-        let joined: String = segs[..keep]
-            .iter()
-            .map(|(k, a)| format!("{k} {a}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if font::measure_text(fonts, &joined, sz, FontRole::Mono) <= max_w {
-            return &segs[..keep];
-        }
-        keep -= 1;
+    if segs.is_empty() {
+        return segs;
     }
-    &segs[..keep.min(segs.len())]
+    let sep_w = font::measure_text(fonts, " · ", sz, FontRole::Mono);
+    let sp_w = font::measure_text(fonts, " ", sz, FontRole::Mono);
+    let mut used = 0u32;
+    let mut keep = 0usize;
+    for (i, (k, a)) in segs.iter().enumerate() {
+        let w = (if i > 0 { sep_w } else { 0 })
+            + font::measure_text(fonts, k, sz, FontRole::Mono)
+            + sp_w
+            + font::measure_text(fonts, a, sz, FontRole::Mono);
+        if i > 0 && used.saturating_add(w) > max_w {
+            break;
+        }
+        used = used.saturating_add(w);
+        keep = i + 1;
+    }
+    &segs[..keep.max(1)]
 }

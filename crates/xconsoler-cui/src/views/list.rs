@@ -277,6 +277,10 @@ fn paint_highlighted_text(
     hit_color: Rgba,
     fonts: &CuiFontStack,
 ) {
+    if query.trim().is_empty() {
+        push_text(&mut scene.ops, x, y, text, size_px, base_color, FontRole::Mono);
+        return;
+    }
     let mask = matched_char_mask(query, text);
     let chars: Vec<char> = text.chars().collect();
     let (mut i, mut pen_x) = (0, x);

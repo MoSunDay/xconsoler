@@ -3,8 +3,10 @@
 //! [`crate::runner_handlers`].
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use calloop::channel::Sender;
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{LoopHandle, RegistrationToken};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::output::OutputState;
@@ -100,7 +102,33 @@ pub struct WaylandState {
     pub dirty: bool,
     pub first_frame: bool,
     pub frame_pending: bool,
+    pub frame_watchdog: Option<RegistrationToken>,
     pub quit_code: Option<i32>,
+}
+
+/// Clear `frame_pending` and cancel any armed vsync watchdog timer.
+pub fn clear_frame_pending(st: &mut WaylandState) {
+    st.frame_pending = false;
+    if let Some(tok) = st.frame_watchdog.take() {
+        st.loop_handle.remove(tok);
+    }
+}
+
+fn arm_frame_watchdog(st: &mut WaylandState) {
+    if st.frame_watchdog.is_some() {
+        return;
+    }
+    if let Ok(tok) = st
+        .loop_handle
+        .insert_source(Timer::from_duration(Duration::from_millis(100)), |_, _, st| {
+            st.frame_watchdog = None;
+            st.frame_pending = false;
+            render_if_dirty(st);
+            TimeoutAction::Drop
+        })
+    {
+        st.frame_watchdog = Some(tok);
+    }
 }
 
 /// Request clean exit once (`quit_code` is sticky so shutdown cannot be cancelled).
@@ -114,11 +142,13 @@ pub fn request_quit(st: &mut WaylandState, code: i32) {
 /// double-buffered `wl_shm` slot when dirty, configured, and paced to compositor
 /// `wl_surface::frame` vsync callbacks.
 pub fn render_if_dirty(st: &mut WaylandState) {
-    if !st.dirty
-        || !st.popup.configured
-        || st.quit_code.is_some()
-        || (st.frame_pending && st.first_frame)
-    {
+    if !st.dirty || !st.popup.configured || st.quit_code.is_some() {
+        return;
+    }
+    if st.frame_pending && st.first_frame {
+        // Guard against occluded/minimized/headless compositors that withhold
+        // `wl_surface.frame`: recover cleanly after 100 ms without idle polling.
+        arm_frame_watchdog(st);
         return;
     }
     st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.theme);
@@ -138,6 +168,10 @@ pub fn render_if_dirty(st: &mut WaylandState) {
             st.dirty = false;
             if st.first_frame {
                 st.frame_pending = true;
+            } else {
+                // Pre-warm unloaded CJK fallback faces off-thread right after
+                // Frame 1 maps so the first Chinese keystroke never stalls UI.
+                st.fonts.prewarm_fallbacks();
             }
             st.first_frame = true;
             let _ = st.conn.flush();
@@ -269,7 +303,12 @@ pub fn handle_host_signal(st: &mut WaylandState, sig: HostSignal) {
         }
         HostSignal::UpdateApps(apps) => {
             xconsoler_core::state::set_apps(&mut st.app, apps);
-            st.dirty = true;
+            if matches!(st.app.mode, xconsoler_core::state::Mode::Normal)
+                && st.app.palette.is_none()
+                && !st.app.input.trim().is_empty()
+            {
+                st.dirty = true;
+            }
         }
         HostSignal::Dismiss => request_quit(st, 0),
     }

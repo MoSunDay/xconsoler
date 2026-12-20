@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::Context;
 use base64::engine::general_purpose::STANDARD;
@@ -41,31 +42,64 @@ const SHORTCUTS_B64_VERSION: u32 = 5;
 
 /// One recorded execution. The input is stored base64-encoded so arbitrary
 /// text (quotes, newlines, unicode) survives the JSON roundtrip untouched.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub alias: String,
     pub input_b64: String,
     pub ts: u64,
+    #[serde(skip)]
+    decoded: OnceLock<String>,
+}
+
+impl Clone for HistoryEntry {
+    fn clone(&self) -> Self {
+        let decoded = OnceLock::new();
+        if let Some(s) = self.decoded.get() {
+            let _ = decoded.set(s.clone());
+        }
+        Self {
+            alias: self.alias.clone(),
+            input_b64: self.input_b64.clone(),
+            ts: self.ts,
+            decoded,
+        }
+    }
+}
+
+impl PartialEq for HistoryEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.alias == other.alias && self.input_b64 == other.input_b64 && self.ts == other.ts
+    }
 }
 
 impl HistoryEntry {
     /// Build an entry, base64-encoding the plain input.
     pub fn new(alias: &str, input: &str, ts: u64) -> Self {
+        let decoded = OnceLock::new();
+        let _ = decoded.set(input.to_string());
         HistoryEntry {
             alias: alias.to_string(),
             input_b64: encode_b64(input),
             ts,
+            decoded,
         }
+    }
+
+    /// Cached zero-allocation view of the decoded input.
+    pub fn input_str(&self) -> &str {
+        self.decoded
+            .get_or_init(|| decode_b64(&self.input_b64))
+            .as_str()
     }
 
     /// Decode the stored input.
     pub fn input(&self) -> String {
-        decode_b64(&self.input_b64)
+        self.input_str().to_string()
     }
 
     /// Dedup key: `alias` + NUL + plain input.
     pub fn key(&self) -> String {
-        format!("{}\u{0}{}", self.alias, self.input())
+        format!("{}\u{0}{}", self.alias, self.input_str())
     }
 }
 

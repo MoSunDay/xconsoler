@@ -7,8 +7,15 @@
 
 use xconsoler_cui::Rgba;
 
+#[inline(always)]
+fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// Convert a premultiplied `Argb8888` byte buffer (`[b, g, r, a]` per pixel)
-/// into `softbuffer`'s `0x00RRGGBB` `u32` slice, alpha-compositing over `bg`.
+/// into `softbuffer`'s `0x00RRGGBB` `u32` slice, alpha-compositing over `bg`
+/// using exact division-free integer math (auto-vectorizes cleanly at O3).
 pub fn blit_argb8888_to_rgb32(src: &[u8], dst: &mut [u32], bg: Rgba) {
     let br = u32::from(bg.r);
     let bg_c = u32::from(bg.g);
@@ -19,17 +26,11 @@ pub fn blit_argb8888_to_rgb32(src: &[u8], dst: &mut [u32], bg: Rgba) {
         let g = u32::from(px[1]);
         let r = u32::from(px[2]);
         let a = u32::from(px[3]);
-        if a == 255 {
-            *out = (r << 16) | (g << 8) | b;
-        } else if a == 0 {
-            *out = (br << 16) | (bg_c << 8) | bb;
-        } else {
-            let inv = 255 - a;
-            let or = (r + (br * inv + 127) / 255).min(255);
-            let og = (g + (bg_c * inv + 127) / 255).min(255);
-            let ob = (b + (bb * inv + 127) / 255).min(255);
-            *out = (or << 16) | (og << 8) | ob;
-        }
+        let inv = 255 - a;
+        let or = (r + div255(br * inv)).min(255);
+        let og = (g + div255(bg_c * inv)).min(255);
+        let ob = (b + div255(bb * inv)).min(255);
+        *out = (or << 16) | (og << 8) | ob;
     }
 }
 

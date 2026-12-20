@@ -120,7 +120,12 @@ impl ApplicationHandler<DesktopEvent> for HostState {
             DesktopEvent::AppsLoaded(apps) => {
                 if !apps.is_empty() {
                     xconsoler_core::state::set_apps(&mut self.app, apps);
-                    self.dirty = true;
+                    if matches!(self.app.mode, xconsoler_core::state::Mode::Normal)
+                        && self.app.palette.is_none()
+                        && !self.app.input.trim().is_empty()
+                    {
+                        self.dirty = true;
+                    }
                 }
             }
             DesktopEvent::PasteReady(text) => {
@@ -158,7 +163,7 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 request_redraw_if_dirty(self);
             }
             WindowEvent::Resized(PhysicalSize { width, height }) => {
-                if self.dirty || self.last_surface_size != (width, height) {
+                if self.dirty || self.last_window_physical != (width, height) {
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
                     }

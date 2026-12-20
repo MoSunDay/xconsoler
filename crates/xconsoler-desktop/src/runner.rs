@@ -91,7 +91,9 @@ pub(crate) struct HostState {
     pub window: Option<Arc<Window>>,
     pub scratch_argb: Vec<u8>,
     pub last_surface_size: (u32, u32),
+    pub last_window_physical: (u32, u32),
     pub last_requested_logical: (u32, u32),
+    pub prewarmed_fonts: bool,
     pub last_ime_rect: Option<Rect>,
     pub modifiers: ModifiersState,
     pub cursor_logical: (f32, f32),
@@ -222,6 +224,14 @@ pub(crate) fn sync_window_geometry_and_paint(st: &mut HostState) {
     if let Ok(mut buf) = surface.buffer_mut() {
         blit_argb8888_to_rgb32(&st.scratch_argb, &mut buf, st.cfg.theme.palette.surface);
         let _ = buf.present();
+        if let Some(win) = st.window.as_ref() {
+            let sz = win.inner_size();
+            st.last_window_physical = (sz.width, sz.height);
+        }
+        if !st.prewarmed_fonts {
+            st.prewarmed_fonts = true;
+            st.fonts.prewarm_fallbacks();
+        }
     }
 }
 
@@ -306,7 +316,9 @@ pub fn run_desktop(mut cfg: DesktopConfig) -> Result<i32, String> {
         window: None,
         scratch_argb: Vec::new(),
         last_surface_size: (0, 0),
+        last_window_physical: (0, 0),
         last_requested_logical: initial,
+        prewarmed_fonts: false,
         last_ime_rect: None,
         modifiers: ModifiersState::empty(),
         cursor_logical: (0.0, 0.0),

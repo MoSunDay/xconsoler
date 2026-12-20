@@ -112,13 +112,19 @@ pub fn ranked_candidates_with_apps(
     let (strong_apps, other_apps): (Vec<_>, Vec<_>) =
         app_hits.into_iter().partition(|(score, _)| *score >= 4);
     let q_low = query.to_lowercase();
+    let q_ascii = q_low.is_ascii();
+    let starts_ci = |hay: &str| {
+        if q_ascii && hay.is_ascii() {
+            hay.len() >= q_low.len() && hay.as_bytes()[..q_low.len()].eq_ignore_ascii_case(q_low.as_bytes())
+        } else {
+            hay.to_lowercase().starts_with(&q_low)
+        }
+    };
     let (direct_shortcuts, weak_shortcuts): (Vec<_>, Vec<_>) = if has_scoped {
         (shortcuts, Vec::new())
     } else {
         shortcuts.into_iter().partition(|c| match c {
-            Candidate::Shortcut { alias, key } => {
-                alias.to_lowercase().starts_with(&q_low) || key.to_lowercase().starts_with(&q_low)
-            }
+            Candidate::Shortcut { alias, key } => starts_ci(alias) || starts_ci(key),
             _ => false,
         })
     };
@@ -148,9 +154,10 @@ fn value_of(store: &Store, aliases: &[AliasDef], cand: &Candidate) -> Option<Str
     match cand {
         Candidate::History { idx } => {
             let entry = store.history.get(*idx)?;
+            let raw = entry.input_str();
             Some(match alias::resolve(aliases, &entry.alias) {
-                Some(def) => exec::resolve_shortcuts(def, &entry.input()),
-                None => entry.input(),
+                Some(def) => exec::resolve_shortcuts(def, raw),
+                None => raw.to_string(),
             })
         }
         Candidate::Shortcut { alias, key } => alias::resolve(aliases, alias)
@@ -189,7 +196,7 @@ fn dedup_by_value(
                 if let Some(entry) = store.history.get(*idx) {
                     if let Some(def) = alias::resolve(aliases, &entry.alias) {
                         if is_app_alias(def) {
-                            let target = exec::resolve_shortcuts(def, &entry.input())
+                            let target = exec::resolve_shortcuts(def, entry.input_str())
                                 .trim()
                                 .to_lowercase();
                             if !target.is_empty() {
@@ -288,7 +295,7 @@ fn history_hits(store: &Store, aliases: &[AliasDef], query: &str) -> Vec<Candida
             haystack.clear();
             haystack.push_str(label);
             haystack.push(' ');
-            haystack.push_str(&entry.input());
+            haystack.push_str(entry.input_str());
             fuzzy::score(query, &haystack).is_some()
         })
         .map(|(idx, _)| Candidate::History { idx })
@@ -298,29 +305,37 @@ fn history_hits(store: &Store, aliases: &[AliasDef], query: &str) -> Vec<Candida
 /// Concrete shortcuts fuzzy-matching `query`, by score descending, ties by
 /// alias order then key order. Uncapped: the caller owns the limit.
 fn fuzzy_shortcuts(aliases: &[AliasDef], query: &str) -> Vec<Candidate> {
-    // (score, alias order, key, candidate): only these rows get score-sorted.
-    let mut ranked: Vec<(i32, usize, String, Candidate)> = aliases
-        .iter()
-        .enumerate()
-        .flat_map(|(order, def)| {
-            def.shortcuts.iter().filter_map(move |(key, value)| {
-                let haystack = format!("{} {} {} {}", def.name, def.triggers.join(" "), key, value);
-                fuzzy::score(query, &haystack).map(|s| {
-                    (
-                        s,
-                        order,
-                        key.clone(),
-                        Candidate::Shortcut {
-                            alias: def.name.clone(),
-                            key: key.clone(),
-                        },
-                    )
-                })
-            })
+    // Reuse one scratch haystack buffer and sort borrowed slices before
+    // cloning only the winning Candidate strings.
+    let mut ranked: Vec<(i32, usize, &str, &str)> = Vec::new();
+    let mut haystack = String::with_capacity(128);
+    for (order, def) in aliases.iter().enumerate() {
+        if def.shortcuts.is_empty() {
+            continue;
+        }
+        let triggers_joined = def.triggers.join(" ");
+        for (key, value) in &def.shortcuts {
+            haystack.clear();
+            haystack.push_str(&def.name);
+            haystack.push(' ');
+            haystack.push_str(&triggers_joined);
+            haystack.push(' ');
+            haystack.push_str(key);
+            haystack.push(' ');
+            haystack.push_str(value);
+            if let Some(s) = fuzzy::score(query, &haystack) {
+                ranked.push((s, order, def.name.as_str(), key.as_str()));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.3.cmp(b.3)));
+    ranked
+        .into_iter()
+        .map(|(_, _, alias, key)| Candidate::Shortcut {
+            alias: alias.to_string(),
+            key: key.to_string(),
         })
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    ranked.into_iter().map(|t| t.3).collect()
+        .collect()
 }
 
 /// Concrete-shortcut sub-candidates for a raw input of the form

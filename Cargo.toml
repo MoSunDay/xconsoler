@@ -47,9 +47,31 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Keep software pixel rasterizer & blitter hot loops auto-vectorized at O3.
+# Keep software pixel rasterizer, glyph engine, matching, and Wayland/macOS
+# hot loops auto-vectorized at O3 (avoiding LLVM `minsize` penalties).
 [profile.release.package.xconsoler-cui]
 opt-level = 3
 
 [profile.release.package.xconsoler-desktop]
+opt-level = 3
+
+[profile.release.package.xconsoler-core]
+opt-level = 3
+
+[profile.release.package.xconsoler-wayland]
+opt-level = 3
+
+[profile.release.package.ab_glyph]
+opt-level = 3
+
+[profile.release.package.ab_glyph_rasterizer]
+opt-level = 3
+
+[profile.release.package.owned_ttf_parser]
+opt-level = 3
+
+[profile.release.package.ttf-parser]
+opt-level = 3
+
+[profile.release.package.fontdb]
 opt-level = 3

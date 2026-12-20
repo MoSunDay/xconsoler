@@ -105,6 +105,28 @@ pub struct CuiFontStack {
     cache: RefCell<HashMap<GlyphCacheKey, CachedGlyph>>,
 }
 
+impl CuiFontStack {
+    /// Pre-warm unloaded fallback faces (e.g. 19–50 MB CJK `.ttc`) on a
+    /// detached background thread after Frame 1 maps, eliminating any UI
+    /// thread hitch on the first Chinese keystroke.
+    pub fn prewarm_fallbacks(&self) {
+        let mut pending: Vec<(PathBuf, Arc<OnceLock<Option<LoadedFace>>>)> = Vec::new();
+        for lf in self.mono_faces.iter().chain(self.ui_faces.iter()) {
+            if lf.slot.get().is_none() && !pending.iter().any(|(_, s)| Arc::ptr_eq(s, &lf.slot)) {
+                pending.push((lf.path.clone(), Arc::clone(&lf.slot)));
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for (path, slot) in pending {
+                let _ = slot.get_or_init(|| load_best_face_from_path(&path));
+            }
+        });
+    }
+}
+
 /// Load system monospace-first + CJK/symbol fallback fonts.
 pub fn load_system_fonts() -> CuiFontStack {
     let dirs = system_font_dirs();

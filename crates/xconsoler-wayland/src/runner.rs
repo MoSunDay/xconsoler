@@ -221,6 +221,7 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         dirty: true,
         first_frame: false,
         frame_pending: false,
+        frame_watchdog: None,
         quit_code: None,
     };
 
@@ -300,6 +301,9 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         render_if_dirty(&mut state);
     }
 
+    if let Some(reg) = state.frame_watchdog.take() {
+        state.loop_handle.remove(reg);
+    }
     if let Some(reg) = activation::finish_pending(&mut state.activation) {
         state.loop_handle.remove(reg);
     }

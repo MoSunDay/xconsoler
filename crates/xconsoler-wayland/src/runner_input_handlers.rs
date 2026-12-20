@@ -67,6 +67,7 @@ impl SeatHandler for WaylandState {
     ) {
         match cap {
             Capability::Keyboard => {
+                cancel_repeat(self);
                 if let Some(kb) = self.keyboard.take() {
                     kb.release();
                 }
