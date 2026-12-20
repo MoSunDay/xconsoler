@@ -43,6 +43,21 @@ pub fn insert(s: &str, caret: usize, c: char) -> (String, usize) {
     (cs.into_iter().collect(), at + 1)
 }
 
+/// Insert a string slice at `caret` (used for IME commits and clipboard paste).
+/// Line breaks (`\r` / `\n`) are stripped so pasted multi-line or newline-ended
+/// text never corrupts single-line launcher inputs.
+pub fn insert_str(s: &str, caret: usize, chunk: &str) -> (String, usize) {
+    let clean: Vec<char> = chunk.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    let at = clamp(s, caret);
+    if clean.is_empty() {
+        return (s.to_string(), at);
+    }
+    let mut cs: Vec<char> = s.chars().collect();
+    let added = clean.len();
+    cs.splice(at..at, clean);
+    (cs.into_iter().collect(), at + added)
+}
+
 /// Delete the char before `caret` (Backspace); no-op at the start.
 pub fn backspace(s: &str, caret: usize) -> (String, usize) {
     let at = clamp(s, caret);
@@ -153,6 +168,51 @@ fn cell_width(c: char) -> usize {
     c.width().unwrap_or(1)
 }
 
+/// Display width of `s` in terminal cells (CJK / wide emoji count as 2,
+/// combining marks count as 0). Shared across TUI and CUI width helpers.
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(cell_width).sum()
+}
+
+/// Truncate `s` to whole characters whose total [`display_width`] never exceeds
+/// `max_width`. A wide char that would cross the boundary is dropped whole.
+pub fn truncate_by_width(s: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = cell_width(c);
+        if used + w > max_width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out
+}
+
+/// Truncate `s` to at most `max_width` display cells, appending `…` when cut.
+pub fn truncate_with_ellipsis(s: &str, max_width: usize) -> String {
+    if display_width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let cut = truncate_by_width(s, max_width.saturating_sub(1));
+    format!("{cut}…")
+}
+
+/// Right-pad `s` with ASCII spaces so its [`display_width`] reaches at least
+/// `target_width` (never clips if `s` is already wider).
+pub fn pad_to_width(s: &str, target_width: usize) -> String {
+    let pad = target_width.saturating_sub(display_width(s));
+    if pad == 0 {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(pad))
+    }
+}
+
 /// Visible window around the caret for a cell `budget`: `(before, at, after)`.
 /// `before` holds the chars before the caret, `at` the char the caret sits on
 /// (`None` at the end of the line) and `after` the chars that follow it. The
@@ -214,6 +274,45 @@ mod tests {
     fn insert_counts_chars_not_bytes() {
         // Caret 1 is between the two CJK chars, not inside the first one.
         assert_eq!(insert("中文", 1, '-'), ("中-文".to_string(), 2));
+    }
+
+    #[test]
+    fn insert_str_handles_cjk_mid_caret_and_strips_newlines() {
+        assert_eq!(
+            insert_str("app ", 4, "微信\n"),
+            ("app 微信".to_string(), 6)
+        );
+        assert_eq!(
+            insert_str("ac", 1, "中文\r\n"),
+            ("a中文c".to_string(), 3)
+        );
+        assert_eq!(insert_str("abc", 2, "\r\n"), ("abc".to_string(), 2));
+        assert_eq!(insert_str("abc", 99, "xy"), ("abcxy".to_string(), 5));
+    }
+
+    #[test]
+    fn display_width_truncate_and_pad_respect_wide_chars() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("中文"), 4);
+        assert_eq!(display_width("👍a"), 3);
+
+        assert_eq!(truncate_by_width("中文abc", 0), "");
+        assert_eq!(truncate_by_width("中文abc", 1), "");
+        assert_eq!(truncate_by_width("中文abc", 2), "中");
+        assert_eq!(truncate_by_width("中文abc", 3), "中");
+        assert_eq!(truncate_by_width("中文abc", 4), "中文");
+        assert_eq!(truncate_by_width("👍ab", 3), "👍a");
+
+        assert_eq!(truncate_with_ellipsis("中文", 4), "中文");
+        assert_eq!(truncate_with_ellipsis("中文a", 4), "中…");
+        assert_eq!(truncate_with_ellipsis("中文a", 3), "中…");
+        assert_eq!(truncate_with_ellipsis("中文a", 2), "…");
+        assert_eq!(truncate_with_ellipsis("中文a", 1), "…");
+        assert_eq!(truncate_with_ellipsis("中文a", 0), "");
+
+        assert_eq!(pad_to_width("中文", 6), "中文  ");
+        assert_eq!(pad_to_width("中文", 4), "中文");
+        assert_eq!(pad_to_width("中文", 2), "中文");
     }
 
     #[test]

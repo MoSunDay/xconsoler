@@ -230,4 +230,8 @@ fn truncate_and_pad_helpers() {
     assert_eq!(truncate("abcdef", 4), "abc…");
     assert_eq!(truncate("abc", 8), "abc");
     assert_eq!(pad("ab", 4), "ab  ");
+    // Wide CJK chars consume 2 display cells each.
+    assert_eq!(truncate("中文命令行", 5), "中文…");
+    assert_eq!(pad("中文", 6), "中文  ");
+    assert_eq!(crate::textedit::display_width(&pad("中文", 6)), 6);
 }

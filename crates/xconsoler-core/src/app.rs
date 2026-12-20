@@ -6,19 +6,30 @@
 use std::path::Path;
 
 use crate::action::Action;
+use crate::alias;
 use crate::commands;
-use crate::input::KeyPress;
+use crate::ime::{self, ImeState};
+use crate::input::{ImeEvent, KeyPress};
+use crate::matcher::Candidate;
 use crate::platform::Platform;
 use crate::settings;
 use crate::state::{self, App, Mode, Visibility};
 
 pub use crate::app_colon::submit_colon;
 
+/// Row jump distance for [`Action::PageUp`] / [`Action::PageDown`].
+const PAGE_STEP: i32 = 5;
+
 /// Apply an action in place. `path` is the store.json location used for saves.
 pub fn apply(app: &mut App, action: Action, platform: Platform, path: &Path) {
     match action {
         Action::Nop => {}
         Action::Quit => app.quit = true,
+        Action::Dismiss => {
+            app.palette = None;
+            app.status = None;
+            app.quit = true;
+        }
         Action::ToggleBar => {
             app.palette = None;
             app.visibility = match app.visibility {
@@ -40,6 +51,9 @@ pub fn apply(app: &mut App, action: Action, platform: Platform, path: &Path) {
         Action::Execute => crate::run::execute(app, platform, path),
         Action::SubmitColon => submit_colon(app, path),
         Action::InsertChar(c) => edit(app, crate::textedit::insert(&app.input, app.caret, c)),
+        Action::PasteText(text) => {
+            edit(app, crate::textedit::insert_str(&app.input, app.caret, &text))
+        }
         Action::Backspace => edit(app, crate::textedit::backspace(&app.input, app.caret)),
         Action::DeleteForward => edit(app, crate::textedit::delete(&app.input, app.caret)),
         Action::Motion(m) => app.caret = crate::textedit::motion(&app.input, app.caret, m),
@@ -49,7 +63,34 @@ pub fn apply(app: &mut App, action: Action, platform: Platform, path: &Path) {
         Action::Transpose => edit(app, crate::textedit::transpose(&app.input, app.caret)),
         Action::MoveUp => move_selection(app, -1),
         Action::MoveDown => move_selection(app, 1),
+        Action::PageUp => move_selection(app, -PAGE_STEP),
+        Action::PageDown => move_selection(app, PAGE_STEP),
+        Action::QuickSelect(n) => quick_select(app, n, platform, path),
+        Action::TabComplete => tab_complete(app),
     }
+}
+
+/// Apply one [`ImeEvent`] against `app` and `ime`: preedit/cancel update only
+/// `ImeState`; committed text is inserted at the active input caret (normal
+/// bar or an open `/settings` wizard form).
+pub fn apply_ime(app: &mut App, ime_state: &ImeState, event: &ImeEvent) -> ImeState {
+    let (next_ime, committed) = ime::apply_event(ime_state, event);
+    let Some(text) = committed else {
+        return next_ime;
+    };
+    match &mut app.mode {
+        Mode::Normal => {
+            edit(app, crate::textedit::insert_str(&app.input, app.caret, &text));
+        }
+        Mode::Settings(st) => {
+            if let Some(form) = st.form.as_mut() {
+                let (input, caret) = crate::textedit::insert_str(&form.input, form.caret, &text);
+                form.input = input;
+                form.caret = caret;
+            }
+        }
+    }
+    next_ime
 }
 
 /// Apply one textedit result: replace input+caret, then keep the palette in
@@ -174,6 +215,59 @@ fn palette_accept(app: &mut App, platform: Platform, path: &Path) {
         submit_slash(app, &text, platform);
     } else {
         submit_colon(app, path);
+    }
+}
+
+/// Complete the currently highlighted row into `app.input` without executing
+/// it: palette rows insert their command token, shortcuts insert `<alias> <key>`,
+/// and history rows insert `<label> <input>`.
+fn tab_complete(app: &mut App) {
+    if let Some(i) = app.palette {
+        if let Some(spec) = commands::palette_items(&app.input).get(i).copied() {
+            app.palette = None;
+            set_input(app, commands::insert_text(spec));
+        }
+        return;
+    }
+    let completed = match state::selected(app) {
+        Some(Candidate::Shortcut { alias, key }) => format!("{alias} {key}"),
+        Some(Candidate::History { idx }) => match app.store.history.get(idx) {
+            Some(entry) => {
+                let label = match alias::resolve(&app.aliases, &entry.alias) {
+                    Some(def) => alias::entry_label(def).to_string(),
+                    None => entry.alias.clone(),
+                };
+                let input = entry.input();
+                if input.is_empty() {
+                    label
+                } else {
+                    format!("{label} {input}")
+                }
+            }
+            None => return,
+        },
+        None => return,
+    };
+    set_input(app, completed);
+}
+
+/// Jump directly to 1-based row `n` in the active list (palette or candidates)
+/// and accept/execute it; out-of-range indices are a safe no-op.
+fn quick_select(app: &mut App, n: u8, platform: Platform, path: &Path) {
+    if n == 0 {
+        return;
+    }
+    let idx = usize::from(n - 1);
+    if app.palette.is_some() {
+        if idx < commands::palette_items(&app.input).len() {
+            app.palette = Some(idx);
+            palette_accept(app, platform, path);
+        }
+        return;
+    }
+    if idx < state::candidates(app).len() {
+        app.cursor = idx;
+        crate::run::execute(app, platform, path);
     }
 }
 

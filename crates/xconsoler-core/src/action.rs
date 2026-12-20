@@ -11,6 +11,9 @@ use crate::textedit::Motion;
 pub enum Action {
     Nop,
     Quit,
+    /// Dismiss the launcher cleanly (clears palette/status and exits without
+    /// leaving a hidden TUI strip behind).
+    Dismiss,
     ToggleBar,
     OpenPalette,
     ClosePalette,
@@ -18,6 +21,7 @@ pub enum Action {
     Execute,
     SubmitColon,
     InsertChar(char),
+    PasteText(String),
     Backspace,
     DeleteForward,
     Motion(Motion),
@@ -27,6 +31,13 @@ pub enum Action {
     Transpose,
     MoveUp,
     MoveDown,
+    PageUp,
+    PageDown,
+    /// 1-based quick selection (`Ctrl+1..9` / `Alt+1..9`) into the active list.
+    QuickSelect(u8),
+    /// Fill the currently highlighted candidate or command prefix into the
+    /// input box without executing it.
+    TabComplete,
 }
 
 /// Map a key event to an action. Only `KeyKind::Press` is honoured —
@@ -103,8 +114,15 @@ fn shown_key(app: &App, key: KeyPress) -> Action {
             }
         }
         KeyCode::Esc => Action::ToggleBar,
-        KeyCode::Up => Action::MoveUp,
+        KeyCode::Up | KeyCode::BackTab => Action::MoveUp,
+        KeyCode::Tab if key.mods.shift => Action::MoveUp,
+        KeyCode::Tab if app.palette.is_none() && !app.input.trim().is_empty() => {
+            Action::TabComplete
+        }
         KeyCode::Down | KeyCode::Tab => Action::MoveDown,
+        KeyCode::PageUp => Action::PageUp,
+        KeyCode::PageDown => Action::PageDown,
+        KeyCode::Char(c @ '1'..='9') if ctrl ^ alt => Action::QuickSelect((c as u8) - b'0'),
         KeyCode::Backspace if mods_is_empty(key.mods) => Action::Backspace,
         KeyCode::Delete if mods_is_empty(key.mods) => Action::DeleteForward,
         // Ctrl/Alt + arrows are word motions, bare arrows char motions.
@@ -554,6 +572,53 @@ mod tests {
         assert_eq!(
             on_key(&app, key(KeyCode::Char('x'), KeyModifiers::ALT)),
             Action::Nop
+        );
+    }
+
+    #[test]
+    fn backtab_shift_tab_paging_tab_complete_and_quick_select() {
+        let empty = shown();
+        assert_eq!(
+            on_key(&empty, key(KeyCode::BackTab, KeyModifiers::NONE)),
+            Action::MoveUp
+        );
+        assert_eq!(
+            on_key(&empty, key(KeyCode::Tab, KeyModifiers::SHIFT)),
+            Action::MoveUp
+        );
+        assert_eq!(
+            on_key(&empty, key(KeyCode::PageUp, KeyModifiers::NONE)),
+            Action::PageUp
+        );
+        assert_eq!(
+            on_key(&empty, key(KeyCode::PageDown, KeyModifiers::NONE)),
+            Action::PageDown
+        );
+        assert_eq!(
+            on_key(&empty, key(KeyCode::Char('1'), KeyModifiers::CONTROL)),
+            Action::QuickSelect(1)
+        );
+        assert_eq!(
+            on_key(&empty, key(KeyCode::Char('9'), KeyModifiers::ALT)),
+            Action::QuickSelect(9)
+        );
+        assert_eq!(
+            on_key(
+                &empty,
+                key(KeyCode::Char('2'), KeyModifiers::CONTROL | KeyModifiers::ALT)
+            ),
+            Action::Nop
+        );
+
+        let mut typed = shown();
+        typed.input = "br b".to_string();
+        assert_eq!(
+            on_key(&typed, key(KeyCode::Tab, KeyModifiers::NONE)),
+            Action::TabComplete
+        );
+        assert_eq!(
+            on_key(&typed, key(KeyCode::BackTab, KeyModifiers::NONE)),
+            Action::MoveUp
         );
     }
 }

@@ -52,27 +52,27 @@ const HINTS_FORM: &str = " Enter next/accept · Ctrl+A/E/W/U/K edit · Esc cance
 /// is always returned; a segment wider than the whole width still lands on a
 /// line of its own (the widget clips it) so nothing is dropped silently.
 fn hint_lines(width: usize) -> Vec<String> {
-    let sep_chars = HINT_SEP.chars().count();
+    let sep_cells = textedit::display_width(HINT_SEP);
     let budget = width.saturating_sub(2);
     let mut out: Vec<String> = Vec::new();
     let mut line: Vec<&str> = Vec::new();
     let mut used = 0usize;
     for seg in HINT_SEGMENTS {
-        let seg_chars = seg.chars().count();
+        let seg_cells = textedit::display_width(seg);
         // width of the joined segments once `seg` is appended; the first one
         // of a line needs no separator.
         let needed = if line.is_empty() {
-            seg_chars
+            seg_cells
         } else {
-            used + sep_chars + seg_chars
+            used + sep_cells + seg_cells
         };
         if !line.is_empty() && needed > budget {
             out.push(format!(" {} ", line.join(HINT_SEP)));
             line.clear();
         }
         // after a flush the segment opens a fresh line, so it only counts its
-        // own chars; otherwise `needed` is the joined width.
-        used = if line.is_empty() { seg_chars } else { needed };
+        // own cells; otherwise `needed` is the joined width.
+        used = if line.is_empty() { seg_cells } else { needed };
         line.push(seg);
     }
     if !line.is_empty() {
@@ -227,7 +227,7 @@ pub fn draw(f: &mut Frame, st: &Settings, aliases: &[AliasDef]) {
 fn column_widths(aliases: &[AliasDef], width: usize) -> (usize, usize) {
     let name_w = aliases
         .iter()
-        .map(|d| d.name.chars().count())
+        .map(|d| textedit::display_width(&d.name))
         .chain([4])
         .max()
         .unwrap_or(4)
@@ -235,7 +235,7 @@ fn column_widths(aliases: &[AliasDef], width: usize) -> (usize, usize) {
         .min(width / 3);
     let sc_w = aliases
         .iter()
-        .map(|d| d.triggers.join(",").chars().count())
+        .map(|d| textedit::display_width(&d.triggers.join(",")))
         .chain([9])
         .max()
         .unwrap_or(9)
@@ -327,16 +327,12 @@ fn status_line(status: &Option<(bool, String)>) -> Line<'static> {
 }
 
 fn pad(s: &str, w: usize) -> String {
-    format!("{s:<w$}")
+    textedit::pad_to_width(s, w)
 }
 
-/// Unicode-safe truncation to at most `w` chars (adds `…` when cut).
+/// Display-width-safe truncation to at most `w` cells (adds `…` when cut).
 fn truncate(s: &str, w: usize) -> String {
-    if s.chars().count() <= w {
-        return s.to_string();
-    }
-    let cut: String = s.chars().take(w.saturating_sub(1)).collect();
-    format!("{cut}…")
+    textedit::truncate_with_ellipsis(s, w)
 }
 
 #[cfg(test)]

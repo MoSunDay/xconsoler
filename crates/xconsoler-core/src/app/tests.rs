@@ -229,3 +229,102 @@ fn settings_page_delete_alias_persists() {
         .as_ref()
         .is_some_and(|(ok, m)| *ok && m.contains('t')));
 }
+
+#[test]
+fn tab_complete_fills_shortcut_or_history_without_executing() {
+    let (mut app, _dir, path) = setup();
+    shown(&mut app);
+    app.input = "br b".to_string();
+    app.caret = 4;
+    apply(&mut app, Action::TabComplete, Platform::Linux, &path);
+    assert_eq!(app.input, "br baidu");
+    assert_eq!(app.caret, 8);
+    assert!(!app.quit, "TabComplete fills input without running");
+    assert!(app.store.history.is_empty());
+
+    // History row completion preserves recorded alias + input.
+    history::record(&mut app.store, "app", "微信", 1);
+    app.input = "app 微".to_string();
+    app.caret = app.input.chars().count();
+    apply(&mut app, Action::TabComplete, Platform::Linux, &path);
+    assert_eq!(app.input, "app 微信");
+    assert!(!app.quit);
+}
+
+#[test]
+fn quick_select_paging_paste_dismiss_and_ime_commit() {
+    let (mut app, _dir, path) = setup();
+    shown(&mut app);
+    type_str(&mut app, ":add t printf %s {input}", &path);
+    apply(&mut app, Action::SubmitColon, Platform::Linux, &path);
+
+    // PasteText inserts CJK cleanly at mid-caret and strips newlines.
+    app.input = "t ".to_string();
+    app.caret = 2;
+    apply(
+        &mut app,
+        Action::PasteText("你好\n".to_string()),
+        Platform::Linux,
+        &path,
+    );
+    assert_eq!(app.input, "t 你好");
+    assert_eq!(app.caret, 4);
+
+    // PageDown / PageUp jump multiple rows and clamp.
+    for i in 0..8 {
+        history::record(&mut app.store, "t", &format!("item-{i}"), i as u64 + 1);
+    }
+    app.input.clear();
+    app.caret = 0;
+    app.cursor = 0;
+    apply(&mut app, Action::PageDown, Platform::Linux, &path);
+    assert_eq!(app.cursor, 5);
+    apply(&mut app, Action::PageUp, Platform::Linux, &path);
+    assert_eq!(app.cursor, 0);
+
+    // QuickSelect out-of-range is a safe no-op; in-range runs candidate #2 (index 1 -> item-6).
+    apply(&mut app, Action::QuickSelect(0), Platform::Linux, &path);
+    assert!(!app.quit);
+    apply(&mut app, Action::QuickSelect(9), Platform::Linux, &path);
+    assert!(!app.quit);
+    apply(&mut app, Action::QuickSelect(2), Platform::Linux, &path);
+    assert!(app.quit);
+    assert_eq!(app.store.history[0].input(), "item-6");
+
+    // Dismiss clears palette/status and requests clean exit.
+    let (mut app2, _dir2, path2) = setup();
+    app2.palette = Some(1);
+    app2.status = Some((false, "err".to_string()));
+    apply(&mut app2, Action::Dismiss, Platform::Linux, &path2);
+    assert!(app2.quit);
+    assert_eq!(app2.palette, None);
+    assert_eq!(app2.status, None);
+
+    // apply_ime inserts committed text into normal bar and settings form.
+    let (mut app3, _dir3, path3) = setup();
+    let st = apply_ime(
+        &mut app3,
+        &ImeState::default(),
+        &ImeEvent::Preedit {
+            text: "wx".to_string(),
+            cursor: Some((0, 2)),
+        },
+    );
+    assert!(ime::is_composing(&st));
+    assert!(app3.input.is_empty());
+    let st = apply_ime(&mut app3, &st, &ImeEvent::Commit("微信".to_string()));
+    assert!(!ime::is_composing(&st));
+    assert_eq!(app3.input, "微信");
+
+    app3.input = "/settings".to_string();
+    apply(&mut app3, Action::Execute, Platform::Linux, &path3);
+    apply_settings(&mut app3, key_press(KeyCode::Char('n'), KeyMods::NONE), &path3);
+    let _ = apply_ime(&mut app3, &st, &ImeEvent::Commit("中文别名".to_string()));
+    let Mode::Settings(settings_st) = &app3.mode else {
+        panic!("expected settings mode");
+    };
+    assert_eq!(
+        settings_st.form.as_ref().map(|f| f.input.as_str()),
+        Some("中文别名")
+    );
+}

@@ -48,11 +48,14 @@ fn keys_hint(wake: &str, width: usize) -> String {
 /// Separator between two hints.
 const HINT_SEP: &str = " · ";
 
-/// Rendered width of the joined hints: text + separators + the two spaces
-/// `keys_hint` pads the line with.
+/// Rendered width of the joined hints: display cells of text + separators +
+/// the two spaces `keys_hint` pads the line with.
 fn hint_width(segs: &[String]) -> usize {
-    let text: usize = segs.iter().map(|s| s.chars().count()).sum();
-    let seps = HINT_SEP.chars().count() * segs.len().saturating_sub(1);
+    let text: usize = segs
+        .iter()
+        .map(|s| crate::textedit::display_width(s))
+        .sum();
+    let seps = crate::textedit::display_width(HINT_SEP) * segs.len().saturating_sub(1);
     text + seps + 2
 }
 
@@ -191,44 +194,31 @@ fn draw_status(f: &mut Frame, app: &App, width: u16, y: u16) {
     f.render_widget(Paragraph::new(line), clip(f.area(), row_rect(width, y, 1)));
 }
 
-/// Lay out styled segments on one row: truncation is unicode-safe (whole
-/// `char`s only, no byte slicing); a selected row gets an accent background
-/// padded across the full inner width. Shared with the settings page.
+/// Lay out styled segments on one row: truncation respects Unicode display
+/// width (CJK/emoji = 2 cells, whole chars only, no byte slicing); a selected
+/// row gets an accent background padded across the exact remaining inner cells.
+/// Shared with the settings page.
 pub(crate) fn segments_line(
     segs: Vec<(String, Style)>,
     width: usize,
     selected: bool,
     sel_style: Style,
 ) -> Line<'static> {
-    if selected {
-        let mut spans: Vec<Span> = Vec::new();
-        let mut used = 0usize;
-        for (text, _) in segs {
-            if used >= width {
-                break;
-            }
-            let taken: String = text.chars().take(width - used).collect();
-            used += taken.chars().count();
-            if !taken.is_empty() {
-                spans.push(Span::styled(taken, sel_style));
-            }
-        }
-        if used < width {
-            spans.push(Span::styled(" ".repeat(width - used), sel_style));
-        }
-        return Line::from(spans);
-    }
     let mut spans: Vec<Span> = Vec::new();
     let mut used = 0usize;
     for (text, style) in segs {
         if used >= width {
             break;
         }
-        let taken: String = text.chars().take(width - used).collect();
-        used += taken.chars().count();
+        let taken = crate::textedit::truncate_by_width(&text, width - used);
+        used += crate::textedit::display_width(&taken);
         if !taken.is_empty() {
-            spans.push(Span::styled(taken, style));
+            let eff_style = if selected { sel_style } else { style };
+            spans.push(Span::styled(taken, eff_style));
         }
+    }
+    if selected && used < width {
+        spans.push(Span::styled(" ".repeat(width - used), sel_style));
     }
     Line::from(spans)
 }
@@ -676,5 +666,31 @@ mod tests {
     #[test]
     fn key_hints_never_shrink_past_the_wake_hint() {
         assert_eq!(keys_hint("alt+d", 4), " alt+d hide ");
+    }
+
+    #[test]
+    fn segments_line_truncates_and_pads_cjk_by_display_width() {
+        let sel = Style::new().bg(SELECT_BG).fg(TEXT);
+        // "微信浏览器" = 10 cells; width 7 fits "微信浏" (6 cells) + 1 trailing pad cell.
+        let line = segments_line(
+            vec![("微信浏览器".to_string(), Style::new().fg(TEXT))],
+            7,
+            true,
+            sel,
+        );
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered, "微信浏 ");
+        assert_eq!(crate::textedit::display_width(&rendered), 7);
+
+        // Emoji + ASCII never overflows cell width.
+        let line2 = segments_line(
+            vec![("👍abc".to_string(), Style::new().fg(TEXT))],
+            4,
+            false,
+            sel,
+        );
+        let rendered2: String = line2.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered2, "👍ab");
+        assert_eq!(crate::textedit::display_width(&rendered2), 4);
     }
 }

@@ -13,6 +13,7 @@ pub mod commands;
 pub mod exec;
 pub mod fuzzy;
 pub mod history;
+pub mod ime;
 pub mod input;
 pub mod keyspec;
 pub mod launch;
