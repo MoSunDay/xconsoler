@@ -92,10 +92,12 @@ pub fn on_key(app: &App, key: KeyPress) -> Action {
 fn hidden_key(key: KeyPress) -> Action {
     let ctrl = key.mods.ctrl;
     let alt = key.mods.alt;
+    if key.mods.super_key || (ctrl && alt) {
+        return Action::Nop;
+    }
     match key.code {
         KeyCode::Char('c') if ctrl => Action::Quit,
-        // Alt+Ctrl+D is a mistyped Alt+D: keep it a no-op, do not quit.
-        KeyCode::Char('d') if ctrl && !alt => Action::Quit,
+        KeyCode::Char('d') if ctrl => Action::Quit,
         _ => Action::Nop,
     }
 }
@@ -103,17 +105,20 @@ fn hidden_key(key: KeyPress) -> Action {
 fn shown_key(app: &App, key: KeyPress) -> Action {
     let ctrl = key.mods.ctrl;
     let alt = key.mods.alt;
+    if key.mods.super_key || (ctrl && alt) {
+        return Action::Nop;
+    }
     match key.code {
         KeyCode::Enter => {
             if app.palette.is_some() {
                 Action::PaletteAccept
-            } else if app.input.starts_with(':') {
+            } else if app.input.trim_start().starts_with(':') {
                 Action::SubmitColon
             } else {
                 Action::Execute
             }
         }
-        KeyCode::Esc => Action::ToggleBar,
+        KeyCode::Esc => Action::Nop,
         KeyCode::Up | KeyCode::BackTab => Action::MoveUp,
         KeyCode::Tab if key.mods.shift => Action::MoveUp,
         KeyCode::Tab if app.palette.is_none() && !app.input.trim().is_empty() => {
@@ -123,8 +128,8 @@ fn shown_key(app: &App, key: KeyPress) -> Action {
         KeyCode::PageUp => Action::PageUp,
         KeyCode::PageDown => Action::PageDown,
         KeyCode::Char(c @ '1'..='9') if ctrl ^ alt => Action::QuickSelect((c as u8) - b'0'),
-        KeyCode::Backspace if mods_is_empty(key.mods) => Action::Backspace,
-        KeyCode::Delete if mods_is_empty(key.mods) => Action::DeleteForward,
+        KeyCode::Backspace if !ctrl && !alt && !key.mods.super_key => Action::Backspace,
+        KeyCode::Delete if !ctrl && !alt && !key.mods.super_key => Action::DeleteForward,
         // Ctrl/Alt + arrows are word motions, bare arrows char motions.
         KeyCode::Left if ctrl || alt => Action::Motion(Motion::WordLeft),
         KeyCode::Right if ctrl || alt => Action::Motion(Motion::WordRight),
@@ -151,7 +156,7 @@ fn shown_key(app: &App, key: KeyPress) -> Action {
         KeyCode::Char('n') if ctrl => Action::MoveDown,
         KeyCode::Char('p') if ctrl => Action::MoveUp,
         KeyCode::Char('c') if ctrl => Action::Quit,
-        KeyCode::Char(c) if !ctrl && !alt => Action::InsertChar(c),
+        KeyCode::Char(c) if !ctrl && !alt && !key.mods.super_key => Action::InsertChar(c),
         _ => Action::Nop,
     }
 }

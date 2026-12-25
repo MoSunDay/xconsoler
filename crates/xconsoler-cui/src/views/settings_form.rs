@@ -29,6 +29,7 @@ pub(crate) fn paint_form_panel(
     let sz_hint = t.small_size_px.saturating_sub(1).max(10);
     let pad = 6i32;
     let inner_w = rect.w.saturating_sub(12);
+    scene.ops.push(DrawOp::ClipPush { rect });
 
     // Band 1: step badge + prompt
     let title_band = Rect {
@@ -64,7 +65,7 @@ pub(crate) fn paint_form_panel(
         w: inner_w,
         h: t.prompt_h.saturating_sub(6).max(34),
     };
-    paint_form_input(scene, form, view, input_rect, fonts, theme);
+    paint_form_input(scene, form, view, input_rect, rect, fonts, theme);
 
     // Band 3: validation error red bar (or edit hints) + Submit/Cancel tags
     let bar_y = input_rect.y + input_rect.h as i32 + 6;
@@ -85,8 +86,24 @@ pub(crate) fn paint_form_panel(
         scene, cancel_r.x - 8, bar, submit_lbl,
         view.hover == Some(HitTarget::SettingsFormSubmit), p.accent, fonts, theme,
     );
-    scene.hits.push(HitZone { rect: submit_r, target: HitTarget::SettingsFormSubmit });
-    scene.hits.push(HitZone { rect: cancel_r, target: HitTarget::SettingsFormCancel });
+    let clip_hit = |btn: Rect| -> Option<Rect> {
+        let x0 = btn.x.max(rect.x);
+        let y0 = btn.y.max(rect.y);
+        let x1 = btn.x.saturating_add(btn.w as i32).min(rect.x.saturating_add(rect.w as i32));
+        let y1 = btn.y.saturating_add(btn.h as i32).min(rect.y.saturating_add(rect.h as i32));
+        (x1 > x0 && y1 > y0).then_some(Rect {
+            x: x0,
+            y: y0,
+            w: (x1 - x0) as u32,
+            h: (y1 - y0) as u32,
+        })
+    };
+    if let Some(r) = clip_hit(submit_r) {
+        scene.hits.push(HitZone { rect: r, target: HitTarget::SettingsFormSubmit });
+    }
+    if let Some(r) = clip_hit(cancel_r) {
+        scene.hits.push(HitZone { rect: r, target: HitTarget::SettingsFormCancel });
+    }
 
     let left_avail = (submit_r.x - bar.x - 10).max(0) as u32;
     let (ey, _) = center_text_y(fonts, bar, sz_hint, FontRole::Mono);
@@ -108,6 +125,7 @@ pub(crate) fn paint_form_panel(
         let hint = font::elide_to_px(fonts, "Ctrl+A/E/W/U/K edit", sz_hint, FontRole::Mono, left_avail);
         push_text(&mut scene.ops, bar.x, ey, hint, sz_hint, p.text_muted, FontRole::Mono);
     }
+    scene.ops.push(DrawOp::ClipPop);
 }
 
 fn paint_form_input(
@@ -115,6 +133,7 @@ fn paint_form_input(
     form: &Form,
     view: &CuiViewState,
     rect: Rect,
+    panel_rect: Rect,
     fonts: &CuiFontStack,
     theme: &CuiTheme,
 ) {
@@ -144,12 +163,16 @@ fn paint_form_input(
     };
 
     let caret_idx = textedit::clamp(&form.input, form.caret);
-    let before: String = form.input.chars().take(caret_idx).collect();
-    let after: String = form.input.chars().skip(caret_idx).collect();
+    let split = form
+        .input
+        .char_indices()
+        .nth(caret_idx)
+        .map_or(form.input.len(), |(b, _)| b);
+    let (before, after) = form.input.split_at(split);
     let preedit = view.ime.preedit.as_str();
-    let before_px = font::measure_text(fonts, &before, sz, FontRole::Mono);
+    let before_px = font::measure_text(fonts, before, sz, FontRole::Mono);
     let preedit_px = font::measure_text(fonts, preedit, sz, FontRole::Mono);
-    let after_px = font::measure_text(fonts, &after, sz, FontRole::Mono);
+    let after_px = font::measure_text(fonts, after, sz, FontRole::Mono);
     let caret_rel = before_px + preedit_px;
     let caret_w = if after.is_empty() {
         font::measure_text(fonts, " ", sz, FontRole::Mono).clamp(6, 9)
@@ -178,9 +201,9 @@ fn paint_form_input(
             pen_x += preedit_px as i32;
         }
         let caret_rect = Rect {
-            x: pen_x.clamp(field.x, field.x + field.w.saturating_sub(2) as i32),
+            x: pen_x.clamp(field.x, field.x + field.w.saturating_sub(caret_w) as i32),
             y: body_y.saturating_sub(1),
-            w: caret_w,
+            w: caret_w.min(field.w),
             h: body_h.saturating_add(2).min(field.h),
         };
         scene.caret_rect = Some(caret_rect);
@@ -192,10 +215,27 @@ fn paint_form_input(
         }
         scene.ops.push(DrawOp::ClipPop);
     }
-    scene.hits.push(HitZone {
-        rect: field,
-        target: HitTarget::InputField { text_x },
-    });
+    let hx0 = field.x.max(panel_rect.x);
+    let hy0 = field.y.max(panel_rect.y);
+    let hx1 = field
+        .x
+        .saturating_add(field.w as i32)
+        .min(panel_rect.x.saturating_add(panel_rect.w as i32));
+    let hy1 = field
+        .y
+        .saturating_add(field.h as i32)
+        .min(panel_rect.y.saturating_add(panel_rect.h as i32));
+    if hx1 > hx0 && hy1 > hy0 {
+        scene.hits.push(HitZone {
+            rect: Rect {
+                x: hx0,
+                y: hy0,
+                w: (hx1 - hx0) as u32,
+                h: (hy1 - hy0) as u32,
+            },
+            target: HitTarget::InputField { text_x },
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

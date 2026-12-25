@@ -213,7 +213,7 @@ pub fn draw(f: &mut Frame, st: &Settings, aliases: &[AliasDef]) {
                     Span::styled(" ✗ ", Style::new().fg(ERR)),
                     Span::styled(e.to_string(), Style::new().fg(ERR)),
                 ]),
-                None => Line::from(Span::styled(HINTS_FORM, Style::new().fg(MUTED))),
+                None => Line::from(""),
             });
             lines.push(form_input_line(form, width));
             lines.push(Line::from(Span::styled(HINTS_FORM, Style::new().fg(MUTED))));
@@ -247,13 +247,10 @@ fn column_widths(aliases: &[AliasDef], width: usize) -> (usize, usize) {
 fn header_line(name_w: usize, sc_w: usize, cmd_w: usize, platform: Platform) -> Line<'static> {
     Line::from(Span::styled(
         format!(
-            "{:<nw$}  {:<sw$}  {:<cw$}  shortcuts",
-            "name",
-            "triggers",
-            platform::name(platform),
-            nw = name_w,
-            sw = sc_w,
-            cw = cmd_w
+            "{}  {}  {}  shortcuts",
+            pad(&truncate("name", name_w), name_w),
+            pad(&truncate("triggers", sc_w), sc_w),
+            pad(&truncate(platform::name(platform), cmd_w), cmd_w),
         ),
         Style::new().fg(MUTED),
     ))
@@ -271,9 +268,12 @@ fn alias_segments(
 ) -> Segs {
     match aliases.get(idx) {
         Some(d) => vec![
-            (pad(&d.name, name_w), Style::new().fg(ACCENT)),
+            (pad(&truncate(&d.name, name_w), name_w), Style::new().fg(ACCENT)),
             ("  ".to_string(), Style::new()),
-            (pad(&d.triggers.join(","), sc_w), Style::new().fg(SUBTLE)),
+            (
+                pad(&truncate(&d.triggers.join(","), sc_w), sc_w),
+                Style::new().fg(SUBTLE),
+            ),
             ("  ".to_string(), Style::new()),
             (
                 // Only this platform's stored command: the other platform is

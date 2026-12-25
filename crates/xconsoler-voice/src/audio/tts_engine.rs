@@ -209,20 +209,24 @@ fn probe_local_fallbacks(opts: &TtsEngineOptions) -> Vec<TtsEngineConfig> {
         out.push(TtsEngineConfig::Local(p));
     }
     #[cfg(target_os = "macos")]
-    if let Some(say) = probe_say(opts) {
+    if let Some(say) = probe_say_bin("auto", opts) {
         out.push(TtsEngineConfig::Local(say));
     }
-    if let Some(espeak) = probe_espeak(opts) {
+    if let Some(espeak) = probe_espeak_bin("auto", opts) {
         out.push(TtsEngineConfig::Local(espeak));
     }
     out
 }
 
 fn probe_espeak(opts: &TtsEngineOptions) -> Option<LocalTtsBackend> {
-    let bin = if opts.local_command.trim() == "auto" {
+    probe_espeak_bin(&opts.local_command, opts)
+}
+
+fn probe_espeak_bin(cmd_spec: &str, opts: &TtsEngineOptions) -> Option<LocalTtsBackend> {
+    let bin = if cmd_spec.trim() == "auto" || cmd_spec.trim().is_empty() {
         "espeak-ng"
     } else {
-        opts.local_command.trim()
+        cmd_spec.trim()
     };
     let found = if capture::find_in_path(bin).is_some() {
         bin
@@ -240,12 +244,16 @@ fn probe_espeak(opts: &TtsEngineOptions) -> Option<LocalTtsBackend> {
 }
 
 fn probe_say(opts: &TtsEngineOptions) -> Option<LocalTtsBackend> {
+    probe_say_bin(&opts.local_command, opts)
+}
+
+fn probe_say_bin(cmd_spec: &str, opts: &TtsEngineOptions) -> Option<LocalTtsBackend> {
     #[cfg(target_os = "macos")]
     {
-        let bin = if opts.local_command.trim() == "auto" {
+        let bin = if cmd_spec.trim() == "auto" || cmd_spec.trim().is_empty() {
             "say"
         } else {
-            opts.local_command.trim()
+            cmd_spec.trim()
         };
         capture::find_in_path(bin)?;
         Some(LocalTtsBackend::Say {
@@ -257,7 +265,7 @@ fn probe_say(opts: &TtsEngineOptions) -> Option<LocalTtsBackend> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = opts;
+        let _ = (cmd_spec, opts);
         None
     }
 }

@@ -214,6 +214,7 @@ pub fn start_guarded(
         });
     if spawn_watchdog.is_err() {
         kill_child(&child);
+        let _ = child.lock().unwrap_or_else(|p| p.into_inner()).wait();
         return Err(io::Error::other("recorder watchdog spawn failed"));
     }
     Ok(Recorder {

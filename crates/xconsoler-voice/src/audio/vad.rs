@@ -80,34 +80,61 @@ pub fn new(config: VadConfig) -> VadState {
     }
 }
 
-/// Computes the RMS amplitude (`0.0..=32768.0`) of an s16le mono PCM slice.
+/// Computes the RMS amplitude (`0.0..=32768.0`) of an s16le mono PCM slice
+/// using overflow-free integer `u64` accumulation (auto-vectorizable, zero per-sample `f64`).
 pub fn frame_rms_s16le(frame: &[u8]) -> f32 {
     let pairs = frame.as_chunks::<2>().0;
     if pairs.is_empty() {
         return 0.0;
     }
-    let mut sum_sq = 0.0f64;
-    for pair in pairs {
-        let sample = i16::from_le_bytes(*pair) as f64;
-        sum_sq += sample * sample;
+    let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
+    let (quads, rem) = pairs.as_chunks::<4>();
+    for q in quads {
+        let v0 = i64::from(i16::from_le_bytes(q[0]));
+        let v1 = i64::from(i16::from_le_bytes(q[1]));
+        let v2 = i64::from(i16::from_le_bytes(q[2]));
+        let v3 = i64::from(i16::from_le_bytes(q[3]));
+        s0 = s0.wrapping_add((v0 * v0) as u64);
+        s1 = s1.wrapping_add((v1 * v1) as u64);
+        s2 = s2.wrapping_add((v2 * v2) as u64);
+        s3 = s3.wrapping_add((v3 * v3) as u64);
     }
-    (sum_sq / pairs.len() as f64).sqrt() as f32
+    let mut sum_sq = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
+    for pair in rem {
+        let sample = i64::from(i16::from_le_bytes(*pair));
+        sum_sq = sum_sq.wrapping_add((sample * sample) as u64);
+    }
+    ((sum_sq as f64) / (pairs.len() as f64)).sqrt() as f32
 }
 
 pub fn push_pcm(state: &mut VadState, pcm: &[u8]) -> VadStep {
-    state.pending.extend_from_slice(pcm);
-    let mut utterances = Vec::new();
     let frame_bytes = state.frame_bytes;
-    let mut consumed = 0usize;
-    while state.pending.len().saturating_sub(consumed) >= frame_bytes {
-        let frame = state.pending[consumed..consumed + frame_bytes].to_vec();
-        consumed += frame_bytes;
-        if let Some(done) = process_frame(state, &frame) {
-            utterances.push(done);
+    let mut utterances = Vec::new();
+    if state.pending.is_empty() && pcm.len() >= frame_bytes {
+        let mut off = 0usize;
+        while off + frame_bytes <= pcm.len() {
+            if let Some(done) = process_frame(state, &pcm[off..off + frame_bytes]) {
+                utterances.push(done);
+            }
+            off += frame_bytes;
         }
-    }
-    if consumed > 0 {
-        state.pending.drain(..consumed);
+        if off < pcm.len() {
+            state.pending.extend_from_slice(&pcm[off..]);
+        }
+    } else {
+        state.pending.extend_from_slice(pcm);
+        let mut pending = std::mem::take(&mut state.pending);
+        let mut consumed = 0usize;
+        while pending.len().saturating_sub(consumed) >= frame_bytes {
+            if let Some(done) = process_frame(state, &pending[consumed..consumed + frame_bytes]) {
+                utterances.push(done);
+            }
+            consumed += frame_bytes;
+        }
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        state.pending = pending;
     }
     VadStep {
         utterances,
@@ -129,6 +156,7 @@ pub fn flush(state: &mut VadState, require_min_speech: bool) -> Option<Vec<u8>> 
 
 pub fn discard(state: &mut VadState) {
     reset_utterance(state);
+    state.pending.clear();
     state.preroll.clear();
 }
 
@@ -193,10 +221,14 @@ fn process_frame(state: &mut VadState, frame: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn push_preroll(preroll: &mut VecDeque<Vec<u8>>, frame: &[u8]) {
-    if preroll.len() >= PREROLL_FRAMES {
-        preroll.pop_front();
-    }
-    preroll.push_back(frame.to_vec());
+    let mut recycled = if preroll.len() >= PREROLL_FRAMES {
+        preroll.pop_front().unwrap_or_default()
+    } else {
+        Vec::with_capacity(frame.len())
+    };
+    recycled.clear();
+    recycled.extend_from_slice(frame);
+    preroll.push_back(recycled);
 }
 
 fn take_trimmed_utterance(state: &mut VadState) -> Vec<u8> {

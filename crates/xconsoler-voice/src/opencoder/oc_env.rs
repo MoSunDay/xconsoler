@@ -3,9 +3,10 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::oc_env_doc::{IOR_DESKTOP_CLI_DOC, WORKSPACE_AGENTS_MD};
 
@@ -15,7 +16,6 @@ pub const DEFAULT_ENV_BASE_URL: &str = "http://node03:9001/v1";
 pub const DEFAULT_ENV_MODEL: &str = "Qwen4-35B-A3B-FP8";
 pub const DEFAULT_ENV_CONTEXT_LIMIT: u32 = 312_000;
 
-const DEFAULT_LAN_API_KEY: &str = "orlm";
 const CLI_ENTRY_NAME: &str = "ior-desktop";
 
 /// Plain-data specification for provisioning the dedicated OpenCoder Env.
@@ -239,23 +239,24 @@ pub fn extract_url_host(url: &str) -> Option<String> {
 }
 
 pub fn should_bypass_proxy_host(host: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     if h.is_empty() {
         return false;
-    }
-    if h == "localhost"
-        || h == "::1"
-        || !h.contains('.')
-        || h.ends_with(".local")
-        || h.ends_with(".lan")
-        || h.ends_with(".internal")
-    {
-        return true;
     }
     if let Ok(ip) = h.parse::<Ipv4Addr>() {
         return ip.is_loopback() || ip.is_private() || ip.is_link_local();
     }
-    false
+    if let Ok(ip6) = h.parse::<Ipv6Addr>() {
+        let first = ip6.segments()[0];
+        let is_ula = (first & 0xfe00) == 0xfc00;
+        let is_link_local = (first & 0xffc0) == 0xfe80;
+        return ip6.is_loopback() || is_ula || is_link_local;
+    }
+    h == "localhost"
+        || !h.contains('.')
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".internal")
 }
 
 pub fn merge_no_proxy(existing: Option<&str>, host: &str) -> String {
@@ -318,7 +319,15 @@ fn resolve_env_api_key(spec: &DedicatedEnvSpec) -> String {
     if !env_var.is_empty() {
         return format!("{{{env_var}}}");
     }
-    DEFAULT_LAN_API_KEY.to_string()
+    for key_var in ["XCONSOLER_OPENCODER_API_KEY", "OPENCODER_API_KEY"] {
+        if let Ok(val) = std::env::var(key_var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 fn write_if_missing(path: &Path, content: &str, private: bool) -> Result<(), String> {
@@ -338,26 +347,31 @@ fn write_if_changed(path: &Path, content: &str, private: bool) -> Result<(), Str
 }
 
 fn write_atomic(path: &Path, content: &str, private: bool) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .ok_or_else(|| format!("missing parent for {}", path.display()))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("xc-env"),
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("xc-env");
+    let pid = std::process::id();
+    let (tmp, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = parent.join(format!(".{base}.tmp.{pid}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&cand) {
+            Ok(f) => break (cand, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("open {}: {e}", cand.display())),
+        }
+    };
     if let Err(e) = file.write_all(content.as_bytes()) {
         drop(file);
         let _ = fs::remove_file(&tmp);
@@ -392,4 +406,27 @@ fn json_escape(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_proxy_bypass_only_matches_local_and_never_hardcodes_api_key() {
+        assert!(should_bypass_proxy_host("::1"));
+        assert!(should_bypass_proxy_host("[::1]"));
+        assert!(should_bypass_proxy_host("fe80::1"));
+        assert!(should_bypass_proxy_host("fd12:3456::1"));
+        assert!(!should_bypass_proxy_host("2606:4700::1"));
+        assert!(!should_bypass_proxy_host("2001:4860:4860::8888"));
+        assert!(should_bypass_proxy_host("192.168.31.159"));
+        assert!(should_bypass_proxy_host("node03"));
+        assert!(!should_bypass_proxy_host("api.openai.com"));
+
+        let spec = default_env_spec();
+        assert!(spec.api_key.is_empty());
+        let json = render_env_config_json(&spec).expect("render");
+        assert!(!json.contains("\"api_key\": \"orlm\""), "must not hardcode default key");
+    }
 }

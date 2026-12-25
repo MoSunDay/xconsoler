@@ -32,46 +32,82 @@ pub fn build_argv(req: &TurnRequest<'_>) -> Vec<String> {
     argv
 }
 
-/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences.
-pub fn strip_ansi(raw: &str) -> String {
+/// Stateful streaming ANSI CSI (`\x1b[...`) / OSC (`\x1b]...`) stripper that
+/// preserves partial escape sequences split across arbitrary chunk boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AnsiStripper {
+    mode: AnsiMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AnsiMode {
+    #[default]
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+pub fn new_ansi_stripper() -> AnsiStripper {
+    AnsiStripper::default()
+}
+
+pub fn strip_ansi_chunk(state: &mut AnsiStripper, raw: &str) -> String {
     let bytes = raw.as_bytes();
+    if state.mode == AnsiMode::Normal && !bytes.contains(&0x1B) {
+        return raw.to_string();
+    }
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1B && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    i += 2;
-                    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                        i += 1;
-                    }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                    continue;
+    for &b in bytes {
+        match state.mode {
+            AnsiMode::Normal => {
+                if b == 0x1B {
+                    state.mode = AnsiMode::Esc;
+                } else {
+                    out.push(b);
                 }
-                b']' => {
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
-                        }
-                        if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
+            }
+            AnsiMode::Esc => match b {
+                b'[' => state.mode = AnsiMode::Csi,
+                b']' => state.mode = AnsiMode::Osc,
+                0x80..=0xFF => {
+                    state.mode = AnsiMode::Normal;
+                    out.push(b);
                 }
-                _ => {}
+                _ => state.mode = AnsiMode::Normal,
+            },
+            AnsiMode::Csi => {
+                if (0x40..=0x7E).contains(&b) {
+                    state.mode = AnsiMode::Normal;
+                } else if b >= 0x80 {
+                    state.mode = AnsiMode::Normal;
+                    out.push(b);
+                }
+            }
+            AnsiMode::Osc => {
+                if b == 0x07 {
+                    state.mode = AnsiMode::Normal;
+                } else if b == 0x1B {
+                    state.mode = AnsiMode::OscEsc;
+                }
+            }
+            AnsiMode::OscEsc => {
+                if b == b'\\' {
+                    state.mode = AnsiMode::Normal;
+                } else if b != 0x1B {
+                    state.mode = AnsiMode::Osc;
+                }
             }
         }
-        out.push(bytes[i]);
-        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences.
+pub fn strip_ansi(raw: &str) -> String {
+    let mut st = new_ansi_stripper();
+    strip_ansi_chunk(&mut st, raw)
 }
 
 /// Extracts a session ID from an ANSI-stripped `opencoder` stderr line.
@@ -157,4 +193,21 @@ fn valid_session_id(candidate: &str) -> Option<String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     ok.then(|| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stateful_ansi_stripper_handles_split_escape_across_chunks() {
+        let mut st = new_ansi_stripper();
+        let a = strip_ansi_chunk(&mut st, "hello \x1b[3");
+        let b = strip_ansi_chunk(&mut st, "1mworld\x1b]0;tit");
+        let c = strip_ansi_chunk(&mut st, "le\x07!");
+        assert_eq!(format!("{a}{b}{c}"), "hello world!");
+        // Malformed ESC / CSI before UTF-8 CJK must not corrupt the multi-byte char.
+        assert_eq!(strip_ansi("\x1b中文"), "中文");
+        assert_eq!(strip_ansi("\x1b[31中文"), "中文");
+    }
 }

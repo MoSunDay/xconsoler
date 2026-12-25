@@ -82,6 +82,13 @@ fn parse_number(line: &Line, start: usize) -> Result<(Value, usize), String> {
         return Ok((Value::Int(n), next));
     }
     if let Ok(f) = clean.parse::<f64>() {
+        if !f.is_finite() || f < (i64::MIN as f64) || f >= 9_223_372_036_854_775_808.0 {
+            return Err(format!(
+                "line {}:{}: non-finite or out-of-range number '{word}'",
+                line.no,
+                start + 1
+            ));
+        }
         return Ok((Value::Int(f.round() as i64), next));
     }
     Err(format!(

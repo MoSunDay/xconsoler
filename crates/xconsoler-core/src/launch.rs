@@ -160,11 +160,11 @@ pub enum Outcome {
 }
 
 /// How long a spawned launcher gets to prove itself (exited zero) or die
-/// visibly (nonzero). Mirrors `exec`'s background grace: a launcher that is
-/// still running may have worked, but history records only proven runs.
-const GRACE_MS: u64 = 1000;
+/// visibly (nonzero). Kept tight (`120 ms`) so instant failures still surface
+/// while long-lived GUI apps never stall the launcher for a full second.
+const GRACE_MS: u64 = 120;
 /// Poll step while waiting for the launcher to prove itself.
-const POLL_MS: u64 = 10;
+const POLL_MS: u64 = 5;
 
 /// Resolve `input` and start the match, detached from the bar.
 pub fn launch(input: &str, platform: Platform) -> Outcome {
@@ -286,9 +286,28 @@ fn command_for(target: &Resolved, platform: Platform) -> Option<Command> {
         .exec
         .as_deref()
         .filter(|exec| !exec.trim().is_empty())?;
+    let argv = parse_desktop_exec_argv(exec);
+    let (prog, args) = argv.split_first()?;
     let mut command = Command::new("setsid");
-    command.arg("sh").arg("-c").arg(strip_field_codes(exec));
+    command.arg("--").arg(prog).args(args);
     Some(command)
+}
+
+/// Parse a Desktop Entry `Exec=` string into argv per Freedesktop quoting rules,
+/// dropping `%`-field codes (and any token that consisted solely of field codes
+/// so quoted `"%U"` never leaves an empty `""` argument).
+fn parse_desktop_exec_argv(exec: &str) -> Vec<String> {
+    let raw_tokens = crate::hooks::desktop_exec_tokens(exec);
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        let had_field_code = tok.contains('%');
+        let cleaned = strip_field_codes_raw(&tok);
+        if had_field_code && cleaned.trim().is_empty() {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    out
 }
 
 /// Text for a Linux entry with no launcher left to try.
@@ -296,10 +315,10 @@ fn nothing_to_launch(label: &str) -> String {
     format!("{label}: no gtk-launch, gio or Exec= to start it")
 }
 
-/// Drop the desktop spec's `%`-field codes (`%U`, `%f`, `%i`, ...): they are
-/// placeholders for files or URLs the entry expects, and passing them through
-/// to the app would show up as literal arguments. `%%` survives as `%`.
-fn strip_field_codes(exec: &str) -> String {
+/// Drop the desktop spec's `%`-field codes (`%U`, `%f`, `%i`, ...) without
+/// trimming surrounding whitespace (preserving intentional whitespace in quoted
+/// argv tokens). `%%` survives as `%`.
+fn strip_field_codes_raw(exec: &str) -> String {
     let mut out = String::with_capacity(exec.len());
     let mut chars = exec.chars();
     while let Some(c) = chars.next() {
@@ -317,7 +336,15 @@ fn strip_field_codes(exec: &str) -> String {
             None => out.push('%'),
         }
     }
-    out.trim().to_string()
+    out
+}
+
+/// Drop the desktop spec's `%`-field codes (`%U`, `%f`, `%i`, ...): they are
+/// placeholders for files or URLs the entry expects, and passing them through
+/// to the app would show up as literal arguments. `%%` survives as `%`.
+#[cfg(test)]
+fn strip_field_codes(exec: &str) -> String {
+    strip_field_codes_raw(exec).trim().to_string()
 }
 
 /// Give a freshly spawned launcher up to [`GRACE_MS`] to exit, polling in
@@ -333,7 +360,16 @@ fn wait_grace(mut child: Child, label: &str) -> Outcome {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Outcome::Launched(label.to_string()),
             Ok(Some(status)) => return Outcome::Failed(exit_message(label, status)),
-            Ok(None) if Instant::now() >= deadline => return Outcome::Started(label.to_string()),
+            Ok(None) if Instant::now() >= deadline => {
+                // Reap the detached launcher asynchronously so long-lived GUI
+                // hosts never accumulate `<defunct>` zombie processes.
+                let _ = std::thread::Builder::new()
+                    .name("xc-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                return Outcome::Started(label.to_string());
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(POLL_MS)),
             Err(err) => return Outcome::Failed(format!("{label}: launcher probe failed: {err}")),
         }

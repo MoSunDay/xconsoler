@@ -6,32 +6,11 @@
 //! rounded corner boxes and border bands), and zero-alloc glyph iteration.
 
 use crate::font::{self, CuiFontStack};
+use crate::raster_shapes::{
+    blend_px, div255, fill_rect, fill_rounded_rect, fill_rounded_rect_overwrite, intersect_clip,
+    stroke_rounded_rect, ClipRect,
+};
 use crate::scene::{CuiScene, DrawOp, Rect};
-use crate::theme::Rgba;
-
-#[derive(Debug, Clone, Copy)]
-struct ClipRect {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-}
-
-fn intersect_clip(a: ClipRect, b: ClipRect) -> ClipRect {
-    ClipRect {
-        x0: a.x0.max(b.x0),
-        y0: a.y0.max(b.y0),
-        x1: a.x1.min(b.x1),
-        y1: a.y1.min(b.y1),
-    }
-}
-
-/// Exact integer division by 255 for `v <= 65_535` (zero hardware division).
-#[inline(always)]
-fn div255(v: u32) -> u32 {
-    let t = v + 128;
-    (t + (t >> 8)) >> 8
-}
 
 /// Allocate a fresh premultiplied `Argb8888` buffer and rasterize `scene` at
 /// integer HiDPI `scale` (`1..=4`). Returns `(buffer, physical_w, physical_h)`.
@@ -44,7 +23,13 @@ pub fn rasterize_scene_alloc(
     let bw = scene.logical_w.saturating_mul(s);
     let bh = scene.logical_h.saturating_mul(s);
     let mut buf = vec![0u8; (bw as usize) * (bh as usize) * 4];
-    rasterize_scene_inner(scene, fonts, s, &mut buf, false);
+    let full = ClipRect {
+        x0: 0,
+        y0: 0,
+        x1: bw as i32,
+        y1: bh as i32,
+    };
+    rasterize_scene_inner(scene, fonts, s, &mut buf, true, full, true);
     (buf, bw, bh)
 }
 
@@ -57,7 +42,75 @@ pub fn rasterize_scene(
     out_buf: &mut [u8],
 ) -> (u32, u32) {
     let s = scale.clamp(1, 4);
-    rasterize_scene_inner(scene, fonts, s, out_buf, true)
+    let bw = scene.logical_w.saturating_mul(s);
+    let bh = scene.logical_h.saturating_mul(s);
+    let full = ClipRect {
+        x0: 0,
+        y0: 0,
+        x1: bw as i32,
+        y1: bh as i32,
+    };
+    rasterize_scene_inner(scene, fonts, s, out_buf, true, full, true)
+}
+
+/// Incrementally re-rasterize ONLY `damage` (logical DIP rect) into `out_buf`,
+/// leaving all pixels outside `damage` untouched. Pixel-exact with full
+/// [`rasterize_scene`] inside `damage`.
+pub fn rasterize_scene_region(
+    scene: &CuiScene,
+    fonts: &CuiFontStack,
+    scale: u32,
+    out_buf: &mut [u8],
+    damage: Rect,
+) -> (u32, u32) {
+    let s = scale.clamp(1, 4);
+    let bw = scene.logical_w.saturating_mul(s);
+    let bh = scene.logical_h.saturating_mul(s);
+    let full = ClipRect {
+        x0: 0,
+        y0: 0,
+        x1: bw as i32,
+        y1: bh as i32,
+    };
+    let phys = scale_rect(damage, s);
+    let clip = intersect_clip(
+        full,
+        ClipRect {
+            x0: phys.x,
+            y0: phys.y,
+            x1: phys.x.saturating_add(phys.w as i32),
+            y1: phys.y.saturating_add(phys.h as i32),
+        },
+    );
+    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 {
+        return (bw, bh);
+    }
+    let is_full = clip.x0 == 0 && clip.y0 == 0 && clip.x1 == bw as i32 && clip.y1 == bh as i32;
+    rasterize_scene_inner(scene, fonts, s, out_buf, true, clip, is_full)
+}
+
+/// Incrementally re-rasterize a slice of disjoint logical dirty rectangles.
+pub fn rasterize_scene_regions(
+    scene: &CuiScene,
+    fonts: &CuiFontStack,
+    scale: u32,
+    out_buf: &mut [u8],
+    damages: &[Rect],
+) -> (u32, u32) {
+    let s = scale.clamp(1, 4);
+    let bw = scene.logical_w.saturating_mul(s);
+    let bh = scene.logical_h.saturating_mul(s);
+    for &rect in damages {
+        rasterize_scene_region(scene, fonts, s, out_buf, rect);
+    }
+    (bw, bh)
+}
+
+#[inline]
+fn clip_intersects(clip: ClipRect, r: Rect) -> bool {
+    let rx1 = r.x.saturating_add(r.w as i32);
+    let ry1 = r.y.saturating_add(r.h as i32);
+    r.x < clip.x1 && rx1 > clip.x0 && r.y < clip.y1 && ry1 > clip.y0
 }
 
 fn rasterize_scene_inner(
@@ -66,27 +119,26 @@ fn rasterize_scene_inner(
     s: u32,
     out_buf: &mut [u8],
     clear: bool,
+    root_clip: ClipRect,
+    is_full_frame: bool,
 ) -> (u32, u32) {
     let bw = scene.logical_w.saturating_mul(s);
     let bh = scene.logical_h.saturating_mul(s);
-    let byte_len = ((bw as usize) * (bh as usize) * 4).min(out_buf.len());
-    if bw == 0 || bh == 0 || byte_len == 0 {
-        if clear {
+    let byte_len = (bw as usize)
+        .saturating_mul(bh as usize)
+        .saturating_mul(4)
+        .min(out_buf.len());
+    if bw == 0 || bh == 0 || byte_len == 0 || root_clip.x0 >= root_clip.x1 || root_clip.y0 >= root_clip.y1 {
+        if clear && is_full_frame {
             out_buf[..byte_len].fill(0);
         }
         return (bw, bh);
     }
 
-    let root_clip = ClipRect {
-        x0: 0,
-        y0: 0,
-        x1: bw as i32,
-        y1: bh as i32,
-    };
-
     // Fast path: when Op #0 is a full-bounds rounded card background, write it
     // directly without first zeroing the entire framebuffer or reading back
     // dst[3] across every pixel (cuts glass-theme memory traffic by ~66%).
+    let full_frame_bytes = (bw as usize).saturating_mul(bh as usize).saturating_mul(4);
     let mut start_op = 0usize;
     if let Some(DrawOp::FillRoundedRect {
         rect,
@@ -95,37 +147,102 @@ fn rasterize_scene_inner(
     }) = scene.ops.first()
     {
         if clear
+            && byte_len == full_frame_bytes
             && rect.x == 0
             && rect.y == 0
             && rect.w == scene.logical_w
             && rect.h == scene.logical_h
             && color.a > 0
         {
-            fill_rounded_rect_overwrite(
-                &mut out_buf[..byte_len],
-                bw,
-                bw as i32,
-                bh as i32,
-                radius * (s as f32),
-                *color,
-            );
-            start_op = 1;
+            let rad_px = radius * (s as f32);
+            let r_ceil = (rad_px.ceil() as i32 + 1).max(0);
+            if is_full_frame {
+                fill_rounded_rect_overwrite(
+                    &mut out_buf[..byte_len],
+                    bw,
+                    bw as i32,
+                    bh as i32,
+                    rad_px,
+                    *color,
+                );
+                start_op = 1;
+            } else if root_clip.x0 >= r_ceil
+                && root_clip.x1 <= bw as i32 - r_ceil
+                && root_clip.y0 >= r_ceil
+                && root_clip.y1 <= bh as i32 - r_ceil
+            {
+                // Dirty rect sits strictly inside the flat interior of Op #0:
+                // overwrite the tiny span directly with zero SDF math or clearing.
+                let a = color.a as u32;
+                let px = [
+                    div255(color.b as u32 * a) as u8,
+                    div255(color.g as u32 * a) as u8,
+                    div255(color.r as u32 * a) as u8,
+                    color.a,
+                ];
+                for py in root_clip.y0..root_clip.y1 {
+                    let row_start = (py as usize * bw as usize + root_clip.x0 as usize) * 4;
+                    let row_end = (py as usize * bw as usize + root_clip.x1 as usize) * 4;
+                    for chunk in out_buf[row_start..row_end].as_chunks_mut::<4>().0 {
+                        *chunk = px;
+                    }
+                }
+                start_op = 1;
+            } else {
+                clear_clip_region(
+                    &mut out_buf[..byte_len],
+                    bw,
+                    root_clip.x0,
+                    root_clip.y0,
+                    root_clip.x1,
+                    root_clip.y1,
+                );
+            }
         } else if clear {
-            out_buf[..byte_len].fill(0);
+            if is_full_frame {
+                out_buf[..byte_len].fill(0);
+            } else {
+                clear_clip_region(
+                    &mut out_buf[..byte_len],
+                    bw,
+                    root_clip.x0,
+                    root_clip.y0,
+                    root_clip.x1,
+                    root_clip.y1,
+                );
+            }
         }
     } else if clear {
-        out_buf[..byte_len].fill(0);
+        if is_full_frame {
+            out_buf[..byte_len].fill(0);
+        } else {
+            clear_clip_region(
+                &mut out_buf[..byte_len],
+                bw,
+                root_clip.x0,
+                root_clip.y0,
+                root_clip.x1,
+                root_clip.y1,
+            );
+        }
     }
 
-    let mut clips = Vec::with_capacity(4);
-    clips.push(root_clip);
+    let mut clip_stack = [root_clip; 8];
+    let mut clip_len = 1usize;
+    let mut clip_overflow: Vec<ClipRect> = Vec::new();
 
     for op in &scene.ops[start_op..] {
-        let clip = *clips.last().unwrap_or(&root_clip);
+        let clip = if !clip_overflow.is_empty() {
+            *clip_overflow.last().unwrap_or(&root_clip)
+        } else {
+            clip_stack[clip_len - 1]
+        };
         match op {
             DrawOp::FillRect { rect, color } | DrawOp::CaretBlock { rect, color } => {
                 let r = scale_rect(*rect, s);
-                fill_rect(out_buf, bw, clip, r, *color);
+                if clip_intersects(clip, r) {
+                    fill_rect(out_buf, bw, clip, r, *color);
+                }
             }
             DrawOp::FillRoundedRect {
                 rect,
@@ -133,7 +250,9 @@ fn rasterize_scene_inner(
                 color,
             } => {
                 let r = scale_rect(*rect, s);
-                fill_rounded_rect(out_buf, bw, clip, r, radius * (s as f32), *color);
+                if clip_intersects(clip, r) {
+                    fill_rounded_rect(out_buf, bw, clip, r, radius * (s as f32), *color);
+                }
             }
             DrawOp::StrokeRoundedRect {
                 rect,
@@ -142,15 +261,24 @@ fn rasterize_scene_inner(
                 color,
             } => {
                 let r = scale_rect(*rect, s);
-                stroke_rounded_rect(
-                    out_buf,
-                    bw,
-                    clip,
-                    r,
-                    radius * (s as f32),
-                    thickness * (s as f32),
-                    *color,
-                );
+                let pad = (thickness * (s as f32)).ceil() as i32 + 2;
+                let expanded = Rect {
+                    x: r.x.saturating_sub(pad),
+                    y: r.y.saturating_sub(pad),
+                    w: r.w.saturating_add((pad * 2) as u32),
+                    h: r.h.saturating_add((pad * 2) as u32),
+                };
+                if clip_intersects(clip, expanded) {
+                    stroke_rounded_rect(
+                        out_buf,
+                        bw,
+                        clip,
+                        r,
+                        radius * (s as f32),
+                        thickness * (s as f32),
+                        *color,
+                    );
+                }
             }
             DrawOp::HLine {
                 x,
@@ -172,7 +300,9 @@ fn rasterize_scene_inner(
                     w: len.saturating_mul(s),
                     h: (*thickness).max(1).saturating_mul(s),
                 };
-                fill_rect(out_buf, bw, clip, r, *color);
+                if clip_intersects(clip, r) {
+                    fill_rect(out_buf, bw, clip, r, *color);
+                }
             }
             DrawOp::VLine {
                 x,
@@ -187,7 +317,9 @@ fn rasterize_scene_inner(
                     w: (*thickness).max(1).saturating_mul(s),
                     h: len.saturating_mul(s),
                 };
-                fill_rect(out_buf, bw, clip, r, *color);
+                if clip_intersects(clip, r) {
+                    fill_rect(out_buf, bw, clip, r, *color);
+                }
             }
             DrawOp::TextRun {
                 x,
@@ -199,43 +331,99 @@ fn rasterize_scene_inner(
             } => {
                 let ox = x.saturating_mul(s as i32);
                 let oy = y.saturating_mul(s as i32);
+                let px_sz = size_px.saturating_mul(s) as i32;
+                // Coarse Y/X reject (both left and right edges) before touching font shaper.
+                let max_x1 = ox.saturating_add(
+                    (text.len() as i32)
+                        .saturating_mul(px_sz)
+                        .saturating_add(px_sz),
+                );
+                if oy - px_sz >= clip.y1
+                    || oy + px_sz * 2 <= clip.y0
+                    || ox - px_sz >= clip.x1
+                    || max_x1 <= clip.x0
+                {
+                    continue;
+                }
                 let c = *color;
-                font::for_each_raster_glyph(fonts, text, size_px.saturating_mul(s), *role, |gx, gy, g| {
-                    let gx0 = ox + gx;
-                    let gy0 = oy + gy;
-                    let row_start = (clip.y0 - gy0).max(0);
-                    let row_end = (clip.y1 - gy0).min(g.h as i32);
-                    let col_start = (clip.x0 - gx0).max(0);
-                    let col_end = (clip.x1 - gx0).min(g.w as i32);
-                    if row_start >= row_end || col_start >= col_end {
-                        return;
-                    }
-                    let gw = g.w as usize;
-                    for row in row_start..row_end {
-                        let py = gy0 + row;
-                        let cov_row = &g.coverage[(row as usize) * gw..];
-                        for col in col_start..col_end {
-                            let cov = cov_row[col as usize];
-                            if cov > 0 {
-                                blend_px(out_buf, bw, gx0 + col, py, c, cov);
+                let stride_bytes = (bw as usize) * 4;
+                font::for_each_raster_glyph_until_x(
+                    fonts,
+                    text,
+                    size_px.saturating_mul(s),
+                    *role,
+                    ox,
+                    clip.x1,
+                    |gx, gy, g| {
+                        let gx0 = ox + gx;
+                        let gy0 = oy + gy;
+                        let row_start = (clip.y0 - gy0).max(0);
+                        let row_end = (clip.y1 - gy0).min(g.h as i32);
+                        let col_start = (clip.x0 - gx0).max(0);
+                        let col_end = (clip.x1 - gx0).min(g.w as i32);
+                        if row_start >= row_end || col_start >= col_end {
+                            return;
+                        }
+                        let gw = g.w as usize;
+                        if c.a == 255 {
+                            blit_glyph_opaque(
+                                out_buf,
+                                stride_bytes,
+                                gx0,
+                                gy0,
+                                gw,
+                                &g.coverage,
+                                row_start,
+                                row_end,
+                                col_start,
+                                col_end,
+                                c.r,
+                                c.g,
+                                c.b,
+                            );
+                        } else {
+                            for row in row_start..row_end {
+                                let py = gy0 + row;
+                                let cov_row = &g.coverage[(row as usize) * gw..];
+                                for col in col_start..col_end {
+                                    let cov = cov_row[col as usize];
+                                    if cov > 0 {
+                                        blend_px(out_buf, bw, gx0 + col, py, c, cov);
+                                    }
+                                }
                             }
                         }
-                    }
-                });
+                    },
+                );
             }
             DrawOp::ClipPush { rect } => {
                 let r = scale_rect(*rect, s);
-                let next = ClipRect {
-                    x0: r.x,
-                    y0: r.y,
-                    x1: r.x.saturating_add(r.w as i32),
-                    y1: r.y.saturating_add(r.h as i32),
-                };
-                clips.push(intersect_clip(clip, next));
+                let next = intersect_clip(
+                    clip,
+                    ClipRect {
+                        x0: r.x,
+                        y0: r.y,
+                        x1: r.x.saturating_add(r.w as i32),
+                        y1: r.y.saturating_add(r.h as i32),
+                    },
+                );
+                if clip_overflow.is_empty() && clip_len < clip_stack.len() {
+                    clip_stack[clip_len] = next;
+                    clip_len += 1;
+                } else {
+                    if clip_overflow.is_empty() {
+                        clip_overflow.extend_from_slice(&clip_stack[..clip_len]);
+                    }
+                    clip_overflow.push(next);
+                }
             }
             DrawOp::ClipPop => {
-                if clips.len() > 1 {
-                    clips.pop();
+                if !clip_overflow.is_empty() {
+                    if clip_overflow.len() > 1 {
+                        clip_overflow.pop();
+                    }
+                } else if clip_len > 1 {
+                    clip_len -= 1;
                 }
             }
         }
@@ -269,348 +457,73 @@ fn scale_rect(r: Rect, s: u32) -> Rect {
     }
 }
 
-#[inline(always)]
-fn blend_px(buf: &mut [u8], stride_w: u32, x: i32, y: i32, c: Rgba, coverage: u8) {
-    if coverage == 0 || c.a == 0 {
+fn clear_clip_region(buf: &mut [u8], stride_w: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let stride_bytes = (stride_w as usize) * 4;
+    let x0_b = (x0.max(0) as usize) * 4;
+    let x1_b = (x1.max(0) as usize) * 4;
+    if x1_b <= x0_b {
         return;
     }
-    let sa = if coverage == 255 {
-        u32::from(c.a)
-    } else {
-        div255(u32::from(c.a) * u32::from(coverage))
-    };
-    if sa == 0 {
-        return;
-    }
-    let i = ((y as usize) * (stride_w as usize) + (x as usize)) * 4;
-    if i + 3 >= buf.len() {
-        return;
-    }
-    if sa == 255 {
-        buf[i] = c.b;
-        buf[i + 1] = c.g;
-        buf[i + 2] = c.r;
-        buf[i + 3] = 255;
-        return;
-    }
-    let sr = div255(u32::from(c.r) * sa);
-    let sg = div255(u32::from(c.g) * sa);
-    let sb = div255(u32::from(c.b) * sa);
-    let da = u32::from(buf[i + 3]);
-    if da == 0 {
-        buf[i] = sb as u8;
-        buf[i + 1] = sg as u8;
-        buf[i + 2] = sr as u8;
-        buf[i + 3] = sa as u8;
-        return;
-    }
-    let inv = 255 - sa;
-    let out_a = (sa + div255(da * inv)).min(255);
-    buf[i] = (sb + div255(u32::from(buf[i]) * inv)).min(out_a) as u8;
-    buf[i + 1] = (sg + div255(u32::from(buf[i + 1]) * inv)).min(out_a) as u8;
-    buf[i + 2] = (sr + div255(u32::from(buf[i + 2]) * inv)).min(out_a) as u8;
-    buf[i + 3] = out_a as u8;
-}
-
-/// Fast horizontal span fill (hoists premultiplied source terms outside the loop).
-#[inline]
-fn fill_span(buf: &mut [u8], stride_w: u32, x0: i32, x1: i32, y: i32, c: Rgba) {
-    if x0 >= x1 || c.a == 0 || y < 0 {
-        return;
-    }
-    let start = ((y as usize) * (stride_w as usize) + (x0 as usize)) * 4;
-    let end = ((y as usize) * (stride_w as usize) + (x1 as usize)) * 4;
-    if end > buf.len() {
-        return;
-    }
-    let row = &mut buf[start..end];
-    if c.a == 255 {
-        let px = [c.b, c.g, c.r, 255];
-        for dst in row.as_chunks_mut::<4>().0 {
-            *dst = px;
-        }
-        return;
-    }
-    let sa = u32::from(c.a);
-    let sr = div255(u32::from(c.r) * sa);
-    let sg = div255(u32::from(c.g) * sa);
-    let sb = div255(u32::from(c.b) * sa);
-    let inv = 255 - sa;
-    let fresh = [sb as u8, sg as u8, sr as u8, sa as u8];
-    for dst in row.as_chunks_mut::<4>().0 {
-        let da = u32::from(dst[3]);
-        if da == 0 {
-            *dst = fresh;
-        } else {
-            let out_a = (sa + div255(da * inv)).min(255);
-            dst[0] = (sb + div255(u32::from(dst[0]) * inv)).min(out_a) as u8;
-            dst[1] = (sg + div255(u32::from(dst[1]) * inv)).min(out_a) as u8;
-            dst[2] = (sr + div255(u32::from(dst[2]) * inv)).min(out_a) as u8;
-            dst[3] = out_a as u8;
-        }
-    }
-}
-
-fn fill_rect(buf: &mut [u8], stride_w: u32, clip: ClipRect, r: Rect, c: Rgba) {
-    if r.w == 0 || r.h == 0 || c.a == 0 {
-        return;
-    }
-    let x0 = r.x.max(clip.x0);
-    let y0 = r.y.max(clip.y0);
-    let x1 = r.x.saturating_add(r.w as i32).min(clip.x1);
-    let y1 = r.y.saturating_add(r.h as i32).min(clip.y1);
-    for py in y0..y1 {
-        fill_span(buf, stride_w, x0, x1, py, c);
-    }
-}
-
-/// Branchless full-bounds overwrite of a rounded card onto an uninitialized
-/// or stale framebuffer: writes exact premultiplied `[sb, sg, sr, sa]` across
-/// interior spans without reading dst, and writes exact corner-SDF pixels
-/// (zeroing outside pixels) in the 4 small corner boxes.
-fn fill_rounded_rect_overwrite(
-    buf: &mut [u8],
-    stride_w: u32,
-    w: i32,
-    h: i32,
-    rad: f32,
-    c: Rgba,
-) {
-    let sa = u32::from(c.a);
-    let sr = if sa == 255 { u32::from(c.r) } else { div255(u32::from(c.r) * sa) };
-    let sg = if sa == 255 { u32::from(c.g) } else { div255(u32::from(c.g) * sa) };
-    let sb = if sa == 255 { u32::from(c.b) } else { div255(u32::from(c.b) * sa) };
-    let solid_px = [sb as u8, sg as u8, sr as u8, sa as u8];
-    let rad = rad.clamp(0.0, (w.min(h) as f32) * 0.5);
-    if rad <= 0.25 {
-        for dst in buf.as_chunks_mut::<4>().0 {
-            *dst = solid_px;
-        }
-        return;
-    }
-
-    let cx = (w as f32) * 0.5;
-    let cy = (h as f32) * 0.5;
-    let bx = cx - rad;
-    let by = cy - rad;
-    let band = (rad + 1.0).ceil() as i32;
-    let top_end = band.min(h);
-    let bot_start = (h - band).max(top_end);
-    let left_end = band.clamp(0, w);
-    let right_start = (w - band).clamp(left_end, w);
-    let stride = stride_w as usize;
-
-    let write_corner_px = |dst: &mut [u8; 4], cov: u8| {
-        if cov == 0 {
-            *dst = [0, 0, 0, 0];
-        } else if cov == 255 {
-            *dst = solid_px;
-        } else {
-            let eff_a = div255(sa * u32::from(cov));
-            if eff_a == 0 {
-                *dst = [0, 0, 0, 0];
-            } else {
-                *dst = [
-                    div255(u32::from(c.b) * eff_a) as u8,
-                    div255(u32::from(c.g) * eff_a) as u8,
-                    div255(u32::from(c.r) * eff_a) as u8,
-                    eff_a as u8,
-                ];
-            }
-        }
-    };
-
-    for py in 0..h {
-        let row_start = py as usize * stride * 4;
-        let row_end = row_start + w as usize * 4;
-        let row = &mut buf[row_start..row_end];
-        let pixels = row.as_chunks_mut::<4>().0;
-        if py >= top_end && py < bot_start {
-            pixels.fill(solid_px);
-            continue;
-        }
-        let dy = (py as f32 + 0.5 - cy).abs() - by;
-        for (px, dst) in pixels[..left_end as usize].iter_mut().enumerate() {
-            let dx = (px as f32 + 0.5 - cx).abs() - bx;
-            write_corner_px(dst, sdf_coverage(rounded_box_sdf(dx, dy, rad)));
-        }
-        if left_end < right_start {
-            if dy + 0.5 <= rad {
-                pixels[left_end as usize..right_start as usize].fill(solid_px);
-            } else {
-                for (offset, dst) in pixels[left_end as usize..right_start as usize]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let px = left_end + offset as i32;
-                    let dx = (px as f32 + 0.5 - cx).abs() - bx;
-                    write_corner_px(dst, sdf_coverage(rounded_box_sdf(dx, dy, rad)));
-                }
-            }
-        }
-        for (offset, dst) in pixels[right_start as usize..].iter_mut().enumerate() {
-            let px = right_start + offset as i32;
-            let dx = (px as f32 + 0.5 - cx).abs() - bx;
-            write_corner_px(dst, sdf_coverage(rounded_box_sdf(dx, dy, rad)));
-        }
-    }
-}
-
-fn fill_rounded_rect(buf: &mut [u8], stride_w: u32, clip: ClipRect, r: Rect, rad: f32, c: Rgba) {
-    if r.w == 0 || r.h == 0 || c.a == 0 {
-        return;
-    }
-    let rad = rad.clamp(0.0, (r.w.min(r.h) as f32) * 0.5);
-    if rad <= 0.25 {
-        fill_rect(buf, stride_w, clip, r, c);
-        return;
-    }
-    let x0 = r.x.max(clip.x0);
-    let y0 = r.y.max(clip.y0);
-    let x1 = r.x.saturating_add(r.w as i32).min(clip.x1);
-    let y1 = r.y.saturating_add(r.h as i32).min(clip.y1);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let cx = r.x as f32 + (r.w as f32) * 0.5;
-    let cy = r.y as f32 + (r.h as f32) * 0.5;
-    let bx = (r.w as f32) * 0.5 - rad;
-    let by = (r.h as f32) * 0.5 - rad;
-
-    // Band boundaries where SDF is strictly flat (dist <= -0.5 -> cov == 255).
-    let band = (rad + 1.0).ceil() as i32;
-    let top_end = (r.y + band).min(y1);
-    let bot_start = (r.y + r.h as i32 - band).max(top_end);
-    let left_end = (r.x + band).clamp(x0, x1);
-    let right_start = (r.x + r.w as i32 - band).clamp(left_end, x1);
-
-    for py in y0..y1 {
-        if py >= top_end && py < bot_start {
-            fill_span(buf, stride_w, x0, x1, py, c);
-            continue;
-        }
-        let dy = (py as f32 + 0.5 - cy).abs() - by;
-        for px in x0..left_end {
-            let dx = (px as f32 + 0.5 - cx).abs() - bx;
-            let cov = sdf_coverage(rounded_box_sdf(dx, dy, rad));
-            if cov > 0 {
-                blend_px(buf, stride_w, px, py, c, cov);
-            }
-        }
-        if left_end < right_start && dy + 0.5 <= rad {
-            fill_span(buf, stride_w, left_end, right_start, py, c);
-        } else {
-            for px in left_end..right_start {
-                let dx = (px as f32 + 0.5 - cx).abs() - bx;
-                let cov = sdf_coverage(rounded_box_sdf(dx, dy, rad));
-                if cov > 0 {
-                    blend_px(buf, stride_w, px, py, c, cov);
-                }
-            }
-        }
-        for px in right_start..x1 {
-            let dx = (px as f32 + 0.5 - cx).abs() - bx;
-            let cov = sdf_coverage(rounded_box_sdf(dx, dy, rad));
-            if cov > 0 {
-                blend_px(buf, stride_w, px, py, c, cov);
-            }
-        }
-    }
-}
-
-fn stroke_rounded_rect(
-    buf: &mut [u8],
-    stride_w: u32,
-    clip: ClipRect,
-    r: Rect,
-    rad: f32,
-    thickness: f32,
-    c: Rgba,
-) {
-    if r.w == 0 || r.h == 0 || c.a == 0 || thickness <= 0.0 {
-        return;
-    }
-    let rad = rad.clamp(0.0, (r.w.min(r.h) as f32) * 0.5);
-    let x0 = r.x.max(clip.x0);
-    let y0 = r.y.max(clip.y0);
-    let x1 = r.x.saturating_add(r.w as i32).min(clip.x1);
-    let y1 = r.y.saturating_add(r.h as i32).min(clip.y1);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let cx = r.x as f32 + (r.w as f32) * 0.5;
-    let cy = r.y as f32 + (r.h as f32) * 0.5;
-    let bx = (r.w as f32) * 0.5 - rad;
-    let by = (r.h as f32) * 0.5 - rad;
-    let min_dist = -(thickness + 0.75);
-
-    // Inner hollow rectangle skipped completely (>98% fewer SDF evaluations).
-    let edge_band = (thickness + 1.5).ceil() as i32;
-    let corner_band = (rad + thickness + 1.5).ceil() as i32;
-    let h_top_end = r.y + edge_band;
-    let h_bot_start = r.y + r.h as i32 - edge_band;
-    let c_top_end = r.y + corner_band;
-    let c_bot_start = r.y + r.h as i32 - corner_band;
-
-    for py in y0..y1 {
-        let dy = (py as f32 + 0.5 - cy).abs() - by;
-        let skip_inner = py >= h_top_end && py < h_bot_start;
-        if !skip_inner {
-            stroke_span(buf, stride_w, x0, x1, py, dy, cx, bx, rad, thickness, min_dist, c);
-        } else {
-            let side = if py < c_top_end || py >= c_bot_start {
-                corner_band
-            } else {
-                edge_band
-            };
-            let left_end = (r.x + side).clamp(x0, x1);
-            let right_start = (r.x + r.w as i32 - side).clamp(left_end, x1);
-            stroke_span(buf, stride_w, x0, left_end, py, dy, cx, bx, rad, thickness, min_dist, c);
-            stroke_span(buf, stride_w, right_start, x1, py, dy, cx, bx, rad, thickness, min_dist, c);
+    for py in y0.max(0)..y1.max(0) {
+        let row_start = (py as usize) * stride_bytes;
+        let a = row_start + x0_b;
+        let b = (row_start + x1_b).min(buf.len());
+        if a < b {
+            buf[a..b].fill(0);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline]
-fn stroke_span(
-    buf: &mut [u8],
-    stride_w: u32,
-    x0: i32,
-    x1: i32,
-    py: i32,
-    dy: f32,
-    cx: f32,
-    bx: f32,
-    rad: f32,
-    thickness: f32,
-    min_dist: f32,
-    c: Rgba,
+fn blit_glyph_opaque(
+    out_buf: &mut [u8],
+    stride_bytes: usize,
+    gx0: i32,
+    gy0: i32,
+    gw: usize,
+    coverage: &[u8],
+    row_start: i32,
+    row_end: i32,
+    col_start: i32,
+    col_end: i32,
+    r: u8,
+    g: u8,
+    b: u8,
 ) {
-    for px in x0..x1 {
-        let dx = (px as f32 + 0.5 - cx).abs() - bx;
-        let dist = rounded_box_sdf(dx, dy, rad);
-        if dist <= 0.75 && dist >= min_dist {
-            let outer = sdf_coverage(dist);
-            let inner = sdf_coverage(-(dist + thickness));
-            let cov = div255(u32::from(outer) * u32::from(inner)) as u8;
-            if cov > 0 {
-                blend_px(buf, stride_w, px, py, c, cov);
+    let (sr, sg, sb) = (r as u32, g as u32, b as u32);
+    let x0_bytes = ((gx0 + col_start) as usize) * 4;
+    let x1_bytes = ((gx0 + col_end) as usize) * 4;
+    let c0 = col_start as usize;
+    let c1 = col_end as usize;
+    for row in row_start..row_end {
+        let py = (gy0 + row) as usize;
+        let row_off = py * stride_bytes;
+        if row_off + x1_bytes > out_buf.len() {
+            continue;
+        }
+        let cov_slice = &coverage[(row as usize) * gw + c0..(row as usize) * gw + c1];
+        let dst_pixels = out_buf[row_off + x0_bytes..row_off + x1_bytes]
+            .as_chunks_mut::<4>()
+            .0;
+        for (px, &cov_u8) in dst_pixels.iter_mut().zip(cov_slice.iter()) {
+            let cov = cov_u8 as u32;
+            if cov == 0 {
+                continue;
+            }
+            if cov == 255 {
+                *px = [b, g, r, 255];
+            } else {
+                let inv = 255 - cov;
+                let da = px[3] as u32;
+                px[0] = div255(sb * cov + (px[0] as u32) * inv) as u8;
+                px[1] = div255(sg * cov + (px[1] as u32) * inv) as u8;
+                px[2] = div255(sr * cov + (px[2] as u32) * inv) as u8;
+                if da != 255 {
+                    px[3] = (cov + div255(da * inv)).min(255) as u8;
+                }
             }
         }
     }
-}
-
-#[inline(always)]
-fn rounded_box_sdf(dx: f32, dy: f32, r: f32) -> f32 {
-    let qx = dx.max(0.0);
-    let qy = dy.max(0.0);
-    (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - r
-}
-
-#[inline(always)]
-fn sdf_coverage(dist: f32) -> u8 {
-    ((0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 #[cfg(test)]

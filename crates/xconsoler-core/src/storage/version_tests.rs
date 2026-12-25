@@ -453,6 +453,7 @@ fn unparseable_newer_store_is_left_in_place() {
     assert_eq!(
         store,
         Store {
+            version: SCHEMA_VERSION + 1,
             from_newer_version: true,
             ..Store::default()
         }

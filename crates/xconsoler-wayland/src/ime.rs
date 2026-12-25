@@ -22,6 +22,8 @@ pub struct ImeDriver {
     pub manager: Option<ZwpTextInputManagerV3>,
     pub text_input: Option<ZwpTextInputV3>,
     pub enabled: bool,
+    pub commit_serial: u32,
+    pub min_done_serial: u32,
     pub last_cursor_rect: Option<Rect>,
     pending_preedit: Option<(String, Option<(usize, usize)>)>,
     pending_commit: Option<String>,
@@ -50,6 +52,8 @@ where
 {
     if driver.text_input.is_none() {
         if let Some(mgr) = driver.manager.as_ref() {
+            driver.commit_serial = 0;
+            driver.min_done_serial = 0;
             driver.text_input = Some(mgr.get_text_input(seat, qh, ()));
         }
     }
@@ -59,6 +63,9 @@ where
 /// anchor popup at `caret_rect`, and commit.
 pub fn on_enter(driver: &mut ImeDriver, proxy: &ZwpTextInputV3, caret_rect: Option<Rect>) {
     driver.enabled = true;
+    driver.pending_preedit = None;
+    driver.pending_commit = None;
+    driver.pending_delete = None;
     proxy.enable();
     proxy.set_content_type(
         zwp_text_input_v3::ContentHint::None,
@@ -73,6 +80,8 @@ pub fn on_enter(driver: &mut ImeDriver, proxy: &ZwpTextInputV3, caret_rect: Opti
     proxy.set_cursor_rectangle(r.x, r.y, r.w.max(1) as i32, r.h.max(1) as i32);
     driver.last_cursor_rect = Some(r);
     proxy.commit();
+    driver.commit_serial = driver.commit_serial.wrapping_add(1);
+    driver.min_done_serial = driver.commit_serial;
 }
 
 /// Handle `zwp_text_input_v3::Event::Leave`: disable IME and preserve any
@@ -90,6 +99,8 @@ pub fn on_leave(
     driver.last_cursor_rect = None;
     proxy.disable();
     proxy.commit();
+    driver.commit_serial = driver.commit_serial.wrapping_add(1);
+    driver.min_done_serial = driver.commit_serial;
 
     if ime::is_composing(cur_ime) {
         let (next, committed) = ime::take_commit(cur_ime, None);
@@ -97,6 +108,50 @@ pub fn on_leave(
         (next, emitted)
     } else {
         (ImeState::default(), None)
+    }
+}
+
+/// Reset remote IME preedit (`disable -> commit -> enable -> commit`) whenever
+/// local UI interaction (Esc, Enter, backdrop/input click) force-commits or
+/// cancels active preedit so fcitx5/ibus does not duplicate text on the next
+/// keystroke.
+pub fn reset_preedit(driver: &mut ImeDriver) {
+    driver.pending_preedit = None;
+    driver.pending_commit = None;
+    driver.pending_delete = None;
+    if !driver.enabled {
+        return;
+    }
+    let Some(proxy) = driver.text_input.as_ref() else {
+        return;
+    };
+    proxy.disable();
+    proxy.commit();
+    driver.commit_serial = driver.commit_serial.wrapping_add(1);
+    proxy.enable();
+    proxy.set_content_type(
+        zwp_text_input_v3::ContentHint::None,
+        zwp_text_input_v3::ContentPurpose::Normal,
+    );
+    if let Some(r) = driver.last_cursor_rect {
+        proxy.set_cursor_rectangle(r.x, r.y, r.w.max(1) as i32, r.h.max(1) as i32);
+    }
+    proxy.commit();
+    driver.commit_serial = driver.commit_serial.wrapping_add(1);
+    driver.min_done_serial = driver.commit_serial;
+}
+
+/// Detach and destroy the active `zwp_text_input_v3` proxy (e.g. on seat removal).
+pub fn detach_seat(driver: &mut ImeDriver) {
+    driver.enabled = false;
+    driver.commit_serial = 0;
+    driver.min_done_serial = 0;
+    driver.pending_preedit = None;
+    driver.pending_commit = None;
+    driver.pending_delete = None;
+    driver.last_cursor_rect = None;
+    if let Some(ti) = driver.text_input.take() {
+        ti.destroy();
     }
 }
 
@@ -126,6 +181,19 @@ pub fn stage_delete_surrounding(driver: &mut ImeDriver, before_bytes: u32, after
     if before_bytes > 0 || after_bytes > 0 {
         driver.pending_delete = Some((before_bytes, after_bytes));
     }
+}
+
+/// Flush double-buffered events staged before `zwp_text_input_v3::Event::Done`,
+/// discarding stale `Done` notifications emitted while disabled or carrying a
+/// serial older than the latest `Enter` / `reset_preedit` commit.
+pub fn finish_done_with_serial(driver: &mut ImeDriver, serial: u32) -> Option<ImeDoneBatch> {
+    if !driver.enabled || (serial.wrapping_sub(driver.min_done_serial) as i32) < 0 {
+        driver.pending_preedit = None;
+        driver.pending_commit = None;
+        driver.pending_delete = None;
+        return None;
+    }
+    Some(finish_done(driver))
 }
 
 /// Flush all double-buffered events staged before `zwp_text_input_v3::Event::Done`.
@@ -160,6 +228,7 @@ pub fn sync_cursor_rect(driver: &mut ImeDriver, caret_rect: Option<Rect>) {
     }
     proxy.set_cursor_rectangle(r.x, r.y, r.w.max(1) as i32, r.h.max(1) as i32);
     proxy.commit();
+    driver.commit_serial = driver.commit_serial.wrapping_add(1);
     driver.last_cursor_rect = Some(r);
 }
 
@@ -286,5 +355,27 @@ mod tests {
             ]
         );
         assert!(parse_inject_text("bogus").is_err());
+    }
+
+    #[test]
+    fn finish_done_with_serial_drops_disabled_and_stale_done_events() {
+        let mut drv = ImeDriver::default();
+        stage_commit(&mut drv, Some("stale".into()));
+        // Disabled driver always drops Done and clears staged events.
+        assert_eq!(finish_done_with_serial(&mut drv, 1), None);
+
+        // Enabled with min_done_serial = 5: serial 4 is stale, serial 5 and 6 pass.
+        drv.enabled = true;
+        drv.commit_serial = 6;
+        drv.min_done_serial = 5;
+        stage_preedit(&mut drv, Some("old".into()), 0, 3);
+        assert_eq!(finish_done_with_serial(&mut drv, 4), None);
+
+        stage_commit(&mut drv, Some("微信".into()));
+        let batch = finish_done_with_serial(&mut drv, 5).expect("serial >= min_done_serial");
+        assert_eq!(
+            batch.events,
+            vec![ImeEvent::Commit("微信".into()), ImeEvent::Cancel]
+        );
     }
 }

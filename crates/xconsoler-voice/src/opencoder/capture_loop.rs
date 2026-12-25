@@ -1,6 +1,7 @@
 //! Continuous microphone capture loop (`xc-oc-capture`) for OpenCoder
 //! full-duplex voice-control.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -35,27 +36,24 @@ fn new_header_stripper() -> HeaderStripper {
     }
 }
 
-fn strip_stream_header(stripper: &mut HeaderStripper, chunk: &[u8]) -> Vec<u8> {
+fn strip_stream_header<'a>(stripper: &mut HeaderStripper, chunk: &'a [u8]) -> Cow<'a, [u8]> {
     if stripper.done {
-        return chunk.to_vec();
+        return Cow::Borrowed(chunk);
     }
     stripper.buf.extend_from_slice(chunk);
-    if stripper.buf.len() < 4 {
-        return Vec::new();
-    }
-    if &stripper.buf[0..4] != b"RIFF" {
-        stripper.done = true;
-        return std::mem::take(&mut stripper.buf);
-    }
-    if stripper.buf.len() < 44 {
-        return Vec::new();
-    }
-    stripper.done = true;
-    let raw = std::mem::take(&mut stripper.buf);
-    if &raw[8..12] == b"WAVE" && &raw[36..40] == b"data" {
-        raw[44..].to_vec()
-    } else {
-        raw
+    match crate::audio::capture_wav::find_wav_data_offset(&stripper.buf) {
+        crate::audio::capture_wav::WavHeaderProbe::Ready(offset) => {
+            stripper.done = true;
+            let raw = std::mem::take(&mut stripper.buf);
+            Cow::Owned(raw[offset..].to_vec())
+        }
+        crate::audio::capture_wav::WavHeaderProbe::NeedMore if stripper.buf.len() < 4096 => {
+            Cow::Borrowed(&[])
+        }
+        _ => {
+            stripper.done = true;
+            Cow::Owned(std::mem::take(&mut stripper.buf))
+        }
     }
 }
 
@@ -256,9 +254,13 @@ fn sync_control_flags(
 ) {
     sync_turn_gen(signals, seen_gen, vad, gate, live, was_speaking, event_tx);
     if signals::take_flush(signals) {
+        gate.barge_in_acc_ms = 0;
         if !gate.barge_in_buf.is_empty() {
             let buffered = std::mem::take(&mut gate.barge_in_buf);
-            let _ = vad::push_pcm(vad, &buffered);
+            let step = vad::push_pcm(vad, &buffered);
+            for utt in step.utterances {
+                dispatch_utterance(signals, event_tx, utterance_tx, utt);
+            }
         }
         if let Some(utt) = vad::flush(vad, false) {
             live_preview::set_speaking(live, false);
@@ -298,11 +300,11 @@ fn open_source(
         .map_err(|err| format!("capture spawn {}: {err}", argv[0]))
 }
 
-fn read_next_chunk(
+fn read_next_chunk<'a>(
     source: &mut CaptureSource,
-    buf: &mut [u8],
+    buf: &'a mut [u8],
     signals: &Arc<OcSignals>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Cow<'a, [u8]>>, String> {
     match source {
         CaptureSource::Subprocess(rec) => loop {
             if signals::is_exited(signals) {
@@ -311,7 +313,7 @@ fn read_next_chunk(
             }
             match rec.stdout.read(buf) {
                 Ok(0) => return Ok(None),
-                Ok(n) => return Ok(Some(buf[..n].to_vec())),
+                Ok(n) => return Ok(Some(Cow::Borrowed(&buf[..n]))),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(format!("capture read: {e}")),
             }
@@ -320,7 +322,8 @@ fn read_next_chunk(
             reader,
             Duration::from_millis(40),
             Some(&|| signals::is_exited(signals)),
-        ),
+        )
+        .map(|opt| opt.map(Cow::Owned)),
     }
 }
 

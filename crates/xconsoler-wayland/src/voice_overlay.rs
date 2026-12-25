@@ -35,8 +35,8 @@ pub use crate::voice_overlay_state::{
     DEFAULT_VOICE_MARGIN_BOTTOM,
 };
 use crate::voice_overlay_state::{
-    destroy_voice_surface, drain_voice_ipc, handle_voice_host_signal, new_anim_and_cache,
-    present_voice_frame, tick_voice_runtime, VoiceWaylandState,
+    destroy_voice_surface, drain_voice_ipc, handle_voice_host_signal, min_voice_frame_interval,
+    new_anim_and_cache, present_voice_frame, tick_voice_runtime, VoiceWaylandState,
 };
 
 const FRAME_TICK_MS: u64 = 16;
@@ -50,10 +50,16 @@ pub fn run_voice_overlay(mut config: VoiceOverlayConfig) -> Result<i32, String> 
     let ipc_server = ipc::bind_server(sock_path)
         .map_err(|e| format!("bind voice IPC socket: {e}"))?;
 
+    // Overlap font discovery/mmap on a worker thread with Wayland setup &
+    // OpenCoder runtime startup to minimize cold-start time to Frame 1.
+    let font_loader = config
+        .fonts
+        .take()
+        .map_or_else(|| Some(std::thread::spawn(load_system_fonts)), |_| None);
+
     let merged_cfg = voice_cfg::load_config(config.opencoder_config_path.as_deref());
     let (oc_set, voice_set) = oc_settings::freeze_settings(&merged_cfg);
     let mut runtime = opencoder::new_runtime(oc_set, voice_set);
-    let _ = opencoder::start(&mut runtime);
 
     let conn = Connection::connect_to_env()
         .map_err(|e| format!("failed to connect Wayland display: {e}"))?;
@@ -104,7 +110,14 @@ pub fn run_voice_overlay(mut config: VoiceOverlayConfig) -> Result<i32, String> 
         cb(&surface, initial_size, 1);
     }
 
-    let fonts = config.fonts.unwrap_or_else(load_system_fonts);
+    let _ = conn.flush();
+    // Start OpenCoder audio/worker threads right after initial Wayland surface
+    // commit + flush so the compositor configures the overlay in parallel.
+    let _ = opencoder::start(&mut runtime);
+    let fonts = match font_loader {
+        Some(handle) => handle.join().unwrap_or_else(|_| load_system_fonts()),
+        None => config.fonts.unwrap_or_else(load_system_fonts),
+    };
     let (anim, render_cache) = new_anim_and_cache();
 
     let mut event_loop: EventLoop<'static, VoiceWaylandState> =
@@ -131,10 +144,23 @@ pub fn run_voice_overlay(mut config: VoiceOverlayConfig) -> Result<i32, String> 
             Timer::from_duration(Duration::from_millis(FRAME_TICK_MS)),
             |_, _, st| {
                 tick_voice_runtime(st);
-                if !st.quit && !st.frame_cb_armed {
+                let interval = min_voice_frame_interval(st);
+                let elapsed = st.last_frame_at.elapsed();
+                if !st.quit
+                    && ((!st.frame_pending && elapsed >= interval)
+                        || elapsed >= Duration::from_millis(100))
+                {
+                    st.frame_pending = false;
                     present_voice_frame(st);
                 }
-                TimeoutAction::ToDuration(Duration::from_millis(FRAME_TICK_MS))
+                // While `wl_surface.frame` is armed, vsync drives animation so
+                // the timer only acts as a 100 ms occlusion watchdog.
+                let next = if st.frame_cb_armed {
+                    Duration::from_millis(100)
+                } else {
+                    min_voice_frame_interval(st)
+                };
+                TimeoutAction::ToDuration(next)
             },
         )
         .map_err(|e| format!("insert voice tick timer: {e}"))?;
@@ -166,19 +192,28 @@ pub fn run_voice_overlay(mut config: VoiceOverlayConfig) -> Result<i32, String> 
         pool: None,
         slot_capacity: 0,
         halves: [None, None],
+        slot_backdrop_gen: [0, 0],
+        slot_phys_size: [(0, 0), (0, 0)],
+        backdrop_gen: 1,
         retired: Vec::new(),
         attached: usize::MAX,
         logical_size: initial_size,
         scale: 1,
         configured: false,
         frame_cb_armed: false,
+        frame_pending: false,
+        last_frame_at: Instant::now(),
+        last_input_card: None,
         blur_enabled: config.blur,
         blur_mgr,
         blur_surface,
         surface_hooks: config.surface_hooks,
+        seat: None,
         keyboard: None,
         pointer: None,
         touch: None,
+        prev_dirty_rects: Vec::new(),
+        static_presented: false,
         modifiers: Modifiers::default(),
         pointer_pos: (0.0, 0.0),
         hovered_action: VoiceChipAction::None,
@@ -188,6 +223,8 @@ pub fn run_voice_overlay(mut config: VoiceOverlayConfig) -> Result<i32, String> 
         opacity: config.opacity,
         anim,
         render_cache,
+        cached_model: None,
+        model_dirty: true,
         runtime,
         ipc_server: Some(ipc_server),
         start_instant: Instant::now(),

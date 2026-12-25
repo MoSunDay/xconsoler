@@ -10,6 +10,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const POLL_TICK: Duration = Duration::from_millis(25);
+const MAX_TTS_STDOUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TTS_STDERR_BYTES: usize = 256 * 1024;
 
 /// Private `0600` temp WAV file cleaned automatically on `Drop`.
 pub(super) struct TempAudioFile {
@@ -24,21 +26,25 @@ impl Drop for TempAudioFile {
 
 pub(super) fn alloc_temp_wav(tag: &str) -> Result<TempAudioFile, String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "xconsoler-tts-{tag}-{}-{seq}.wav",
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("xconsoler-tts-{tag}-{pid}-{seq}.wav"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(_) => return Ok(TempAudioFile { path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("tts temp wav create: {err}")),
+        }
     }
-    opts.open(&path)
-        .map_err(|err| format!("tts temp wav create: {err}"))?;
-    Ok(TempAudioFile { path })
+    Err("tts temp wav create: could not allocate unique file".to_string())
 }
 
 pub(super) fn run_cli_capture_stdout(
@@ -64,35 +70,74 @@ pub(super) fn run_cli_capture_stdout(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("tts spawn {}: {err}", argv[0]))?;
-    if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
-        let _ = stdin.write_all(bytes);
-    }
+    // Spawn stdout & stderr drainers BEFORE writing stdin so child processes
+    // that emit audio or logs while reading stdin never deadlock the OS pipe.
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let (out_tx, out_rx) = mpsc::channel();
     let out_handle = std::thread::spawn(move || {
         let mut r = stdout;
         let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
+        let mut tmp = [0u8; 8192];
+        loop {
+            match r.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_TTS_STDOUT_BYTES.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&tmp[..n.min(room)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         let _ = out_tx.send(buf);
     });
     let err_handle = std::thread::spawn(move || {
         let mut r = stderr;
         let mut buf = Vec::new();
-        let _ = r.read_to_end(&mut buf);
+        let mut tmp = [0u8; 4096];
+        loop {
+            match r.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_TTS_STDERR_BYTES.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&tmp[..n.min(room)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         String::from_utf8_lossy(&buf).trim().to_string()
     });
+    let stdin_handle = if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
+        let owned = bytes.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(&owned);
+        }))
+    } else {
+        None
+    };
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1_000));
     let status = loop {
         if should_stop() {
             kill_group(&mut child);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
             let _ = out_handle.join();
             let _ = err_handle.join();
             return Err("cancelled".to_string());
         }
         if Instant::now() >= deadline {
             kill_group(&mut child);
+            if let Some(h) = stdin_handle {
+                let _ = h.join();
+            }
             let _ = out_handle.join();
             let _ = err_handle.join();
             return Err(format!("tts {}: timed out after {timeout_ms} ms", argv[0]));
@@ -102,12 +147,18 @@ pub(super) fn run_cli_capture_stdout(
             Ok(None) => std::thread::sleep(POLL_TICK),
             Err(err) => {
                 kill_group(&mut child);
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 return Err(format!("tts wait {}: {err}", argv[0]));
             }
         }
     };
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
     let _ = out_handle.join();
     let stderr_msg = err_handle.join().unwrap_or_default();
     let stdout_bytes = out_rx.recv().unwrap_or_default();
@@ -122,18 +173,22 @@ pub(super) fn run_cli_capture_stdout(
     Ok(stdout_bytes)
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
 fn kill_group(child: &mut Child) {
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
-        #[cfg(target_os = "macos")]
-        let args = ["-KILL", pgid.as_str()];
-        #[cfg(not(target_os = "macos"))]
-        let args = ["-KILL", "--", pgid.as_str()];
-        let _ = Command::new("kill")
-            .args(args)
-            .stderr(Stdio::null())
-            .status();
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: valid negative process-group id created via `process_group(0)`
+            // and standard POSIX `SIGKILL` (9) before reaping `child`.
+            unsafe {
+                let _ = kill(-(pid as std::os::raw::c_int), 9);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();

@@ -1,6 +1,6 @@
 //! Optional live partial ASR preview while speaking in OpenCoder mode.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -23,6 +23,7 @@ pub struct LivePreview {
     next_bytes: usize,
     busy: Arc<AtomicBool>,
     speaking_now: Arc<AtomicBool>,
+    speech_seq: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -49,12 +50,16 @@ pub fn new_live_preview(voice: &VoiceSettings) -> LivePreview {
         next_bytes: interval_bytes,
         busy: Arc::new(AtomicBool::new(false)),
         speaking_now: Arc::new(AtomicBool::new(false)),
+        speech_seq: Arc::new(AtomicU64::new(0)),
         handle: None,
     }
 }
 
 pub fn set_speaking(live: &mut LivePreview, speaking: bool) {
-    live.speaking_now.store(speaking, Ordering::Release);
+    let prev = live.speaking_now.swap(speaking, Ordering::AcqRel);
+    if prev != speaking {
+        live.speech_seq.fetch_add(1, Ordering::AcqRel);
+    }
     if !speaking {
         live.next_bytes = live.interval_bytes;
     }
@@ -97,6 +102,8 @@ pub fn maybe_trigger(
     let lex_corr = voice.lexicon_correction;
     let busy = Arc::clone(&live.busy);
     let speaking = Arc::clone(&live.speaking_now);
+    let speech_seq_ref = Arc::clone(&live.speech_seq);
+    let my_seq = live.speech_seq.load(Ordering::Acquire);
     let sig = Arc::clone(signals);
     let gen = signals::turn_gen(signals);
     let tx = event_tx.clone();
@@ -108,16 +115,17 @@ pub fn maybe_trigger(
                 prompt: "",
                 hotwords,
             };
-            let res = asr::transcribe_with_options_and_cancel(&remote, &wav, &opts, &|| {
-                signals::is_exited(&sig)
-                    || signals::turn_gen(&sig) != gen
-                    || !speaking.load(Ordering::Acquire)
-            });
-            if let Ok(text) = res {
-                if !signals::is_exited(&sig)
+            let is_still_current = || {
+                !signals::is_exited(&sig)
                     && signals::turn_gen(&sig) == gen
                     && speaking.load(Ordering::Acquire)
-                {
+                    && speech_seq_ref.load(Ordering::Acquire) == my_seq
+            };
+            let res = asr::transcribe_with_options_and_cancel(&remote, &wav, &opts, &|| {
+                !is_still_current()
+            });
+            if let Ok(text) = res {
+                if is_still_current() {
                     let clean =
                         lexicon::postprocess_transcript(lex_corr, lex.as_deref(), &text);
                     if !clean.is_empty() {

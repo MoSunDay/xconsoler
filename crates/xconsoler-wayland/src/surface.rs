@@ -41,11 +41,14 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 
-use xconsoler_cui::{rasterize_scene, CuiFontStack, CuiScene};
+use xconsoler_cui::{
+    diff_scene_damage, rasterize_scene, rasterize_scene_regions, CuiFontStack, CuiScene,
+};
 
 pub use crate::shm_swapchain::{compute_shm_layout, pick_free_slot, BufferSlot, ShmLayout};
 use crate::shm_swapchain::{
-    acquire_half_slot, clear_surface_blur, destroy_all_slots, sync_surface_blur,
+    acquire_half_slot, clear_surface_blur, destroy_all_slots, has_free_half_slot,
+    sync_surface_blur,
 };
 
 /// Default logical top margin below a desktop top bar (e.g. `m0-panel` 36px + gap).
@@ -132,6 +135,8 @@ pub struct PopupSurface {
     pub pool: Option<RawPool>,
     pub slot_capacity: usize,
     pub halves: [Option<BufferSlot>; 2],
+    pub slot_scenes: [Option<CuiScene>; 2],
+    pub slot_scales: [u32; 2],
     pub retired: Vec<(wl_buffer::WlBuffer, Arc<AtomicBool>)>,
     pub attached: usize,
     pub logical_size: (u32, u32),
@@ -141,8 +146,10 @@ pub struct PopupSurface {
     pub configured: bool,
     pub blur_enabled: bool,
     pub frame_cb_armed: bool,
+    pub surface_state_dirty: bool,
     blur_mgr: Option<ExtBackgroundEffectManagerV1>,
     blur_surface: Option<ExtBackgroundEffectSurfaceV1>,
+    last_blur_size: Option<(u32, u32)>,
 }
 
 /// Create the launcher surface in `Overlay` or `Window` mode and invoke
@@ -258,6 +265,8 @@ where
         pool: None,
         slot_capacity: 0,
         halves: [None, None],
+        slot_scenes: [None, None],
+        slot_scales: [0, 0],
         retired: Vec::new(),
         attached: usize::MAX,
         logical_size: (w, h),
@@ -267,18 +276,12 @@ where
         configured: false,
         blur_enabled: config.blur,
         frame_cb_armed: false,
+        surface_state_dirty: false,
         blur_mgr,
         blur_surface: None,
+        last_blur_size: None,
     };
-    sync_surface_blur(
-        popup.blur_enabled,
-        popup.blur_mgr.as_ref(),
-        &mut popup.blur_surface,
-        compositor,
-        &popup.surface,
-        popup.logical_size,
-        qh,
-    );
+    sync_blur(&mut popup, compositor, qh);
     if let Some(cb) = hooks.on_created.as_mut() {
         cb(&popup.surface, popup.logical_size, popup.scale);
     }
@@ -305,8 +308,12 @@ pub fn apply_configure(
     {
         return false;
     }
+    if !was_configured || matches!(popup.shell, ShellSurface::Window(_)) {
+        popup.desired_size = (w, h);
+    }
     if (w, h) != popup.logical_size {
         popup.logical_size = (w, h);
+        popup.surface_state_dirty = true;
         if let Some(cb) = hooks.on_resized.as_mut() {
             cb(&popup.surface, popup.logical_size, popup.scale);
         }
@@ -347,6 +354,7 @@ where
         return false;
     }
     popup.logical_size = target;
+    popup.surface_state_dirty = true;
     match &popup.shell {
         ShellSurface::Layer(l) => l.set_size(target.0, target.1),
         ShellSurface::Window(win) => {
@@ -354,15 +362,7 @@ where
             win.set_max_size(Some(target));
         }
     }
-    sync_surface_blur(
-        popup.blur_enabled,
-        popup.blur_mgr.as_ref(),
-        &mut popup.blur_surface,
-        compositor,
-        &popup.surface,
-        popup.logical_size,
-        qh,
-    );
+    sync_blur(popup, compositor, qh);
     if let Some(cb) = hooks.on_resized.as_mut() {
         cb(&popup.surface, popup.logical_size, popup.scale);
     }
@@ -379,6 +379,25 @@ pub fn set_blur_enabled<D>(
     D: Dispatch<ExtBackgroundEffectSurfaceV1, ()> + Dispatch<wl_region::WlRegion, ()> + 'static,
 {
     popup.blur_enabled = enabled;
+    popup.last_blur_size = None;
+    popup.surface_state_dirty = true;
+    sync_blur(popup, compositor, qh);
+}
+
+/// Re-synchronize the `ext_background_effect_v1` blur region to the current
+/// `popup.logical_size` (skips redundant `wl_region` protocol traffic when
+/// blur state and logical dimensions have not changed).
+pub fn sync_blur<D>(
+    popup: &mut PopupSurface,
+    compositor: &CompositorState,
+    qh: &QueueHandle<D>,
+) where
+    D: Dispatch<ExtBackgroundEffectSurfaceV1, ()> + Dispatch<wl_region::WlRegion, ()> + 'static,
+{
+    if popup.blur_enabled && popup.last_blur_size == Some(popup.logical_size) {
+        return;
+    }
+    let had_blur = popup.blur_surface.is_some();
     sync_surface_blur(
         popup.blur_enabled,
         popup.blur_mgr.as_ref(),
@@ -388,12 +407,57 @@ pub fn set_blur_enabled<D>(
         popup.logical_size,
         qh,
     );
+    if popup.blur_enabled || had_blur {
+        popup.surface_state_dirty = true;
+    }
+    popup.last_blur_size = popup.blur_enabled.then_some(popup.logical_size);
 }
 
-/// Rasterize `scene` into a free double-buffered `wl_shm` slot and commit it.
+/// Invalidate per-slot incremental diff state (e.g. after `HostSignal::ReloadFonts`
+/// or theme/pool replacement) so the next commit performs a full redraw while
+/// preserving `slot_scenes` for pointer hit-testing and IME caret rects until
+/// the next frame commits.
+pub fn invalidate_damage(popup: &mut PopupSurface) {
+    popup.slot_scales = [0, 0];
+}
+
+/// True when at least one SHM half is currently free to paint into without
+/// stalling, so callers can skip `build_scene` when both buffers are busy.
+pub fn has_free_slot(popup: &PopupSurface) -> bool {
+    popup.pool.is_none() || has_free_half_slot(&popup.halves, popup.attached)
+}
+
+/// Rasterize `scene` into a free double-buffered `wl_shm` slot and commit it,
+/// using buffer-age=2 scene diffing (`diff_scene_damage`) + sub-rect
+/// rasterization (`rasterize_scene_regions`) and exact `wl_surface.damage_buffer`
+/// whenever the acquired slot already holds a previous frame at the same size
+/// and scale.
 ///
 /// When `request_frame` is true, requests a `wl_surface::frame` vsync callback
 /// strictly after a free SHM slot is acquired (never on `PresentOutcome::Busy`).
+enum SceneInput<'a> {
+    Borrowed(&'a CuiScene),
+    Owned(CuiScene),
+}
+
+impl<'a> SceneInput<'a> {
+    #[inline]
+    fn as_ref(&self) -> &CuiScene {
+        match self {
+            SceneInput::Borrowed(s) => s,
+            SceneInput::Owned(s) => s,
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> CuiScene {
+        match self {
+            SceneInput::Borrowed(s) => s.clone(),
+            SceneInput::Owned(s) => s,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn present_scene<D>(
     popup: &mut PopupSurface,
@@ -412,9 +476,97 @@ where
         + Dispatch<wl_region::WlRegion, ()>
         + 'static,
 {
+    present_scene_impl(
+        popup,
+        compositor,
+        shm,
+        SceneInput::Borrowed(scene),
+        fonts,
+        request_frame,
+        qh,
+        hooks,
+    )
+}
+
+/// Zero-clone owned variant of [`present_scene`] for internal runners: moves
+/// `scene` directly into `popup.slot_scenes[idx]` without cloning `DrawOp`s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn present_scene_owned<D>(
+    popup: &mut PopupSurface,
+    compositor: &CompositorState,
+    shm: &Shm,
+    scene: CuiScene,
+    fonts: &CuiFontStack,
+    request_frame: bool,
+    qh: &QueueHandle<D>,
+    hooks: &mut SurfaceHooks,
+) -> Result<PresentOutcome, String>
+where
+    D: Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>>
+        + Dispatch<wl_callback::WlCallback, wl_surface::WlSurface>
+        + Dispatch<ExtBackgroundEffectSurfaceV1, ()>
+        + Dispatch<wl_region::WlRegion, ()>
+        + 'static,
+{
+    present_scene_impl(
+        popup,
+        compositor,
+        shm,
+        SceneInput::Owned(scene),
+        fonts,
+        request_frame,
+        qh,
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_scene_impl<D>(
+    popup: &mut PopupSurface,
+    compositor: &CompositorState,
+    shm: &Shm,
+    scene_input: SceneInput<'_>,
+    fonts: &CuiFontStack,
+    request_frame: bool,
+    qh: &QueueHandle<D>,
+    hooks: &mut SurfaceHooks,
+) -> Result<PresentOutcome, String>
+where
+    D: Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>>
+        + Dispatch<wl_callback::WlCallback, wl_surface::WlSurface>
+        + Dispatch<ExtBackgroundEffectSurfaceV1, ()>
+        + Dispatch<wl_region::WlRegion, ()>
+        + 'static,
+{
+    let scene = scene_input.as_ref();
     resize_logical(popup, compositor, scene.logical_w, scene.logical_h, qh, hooks);
     let layout = compute_shm_layout(popup.logical_size.0, popup.logical_size.1, popup.scale);
-    let Some(idx) = acquire_half_slot(
+    let prev_attached = popup.attached;
+
+    // Pre-slot no-op short-circuit: compute compositor front-buffer damage once
+    // BEFORE touching SHM pools/slots so identical scenes skip `acquire_half_slot`
+    // and double `diff_scene_damage` completely.
+    let pre_surface_damage = (prev_attached < 2 && popup.slot_scales[prev_attached] == popup.scale)
+        .then(|| {
+            popup.slot_scenes[prev_attached]
+                .as_ref()
+                .and_then(|front| diff_scene_damage(front, scene))
+        })
+        .flatten();
+    if let Some(ref srects) = pre_surface_damage {
+        if srects.is_empty() {
+            if popup.surface_state_dirty {
+                popup.surface.commit();
+                popup.surface_state_dirty = false;
+            }
+            return Ok(PresentOutcome::Committed {
+                slot: prev_attached,
+                physical_size: (layout.physical_w, layout.physical_h),
+            });
+        }
+    }
+
+    let Some(acq) = acquire_half_slot(
         &mut popup.pool,
         &mut popup.slot_capacity,
         &mut popup.halves,
@@ -422,30 +574,76 @@ where
         &mut popup.attached,
         layout,
         popup.scale,
+        (720, 560),
         shm,
         qh,
     )?
     else {
         return Ok(PresentOutcome::Busy);
     };
+    let idx = acq.slot;
+    if acq.fresh_buffer {
+        popup.slot_scenes[idx] = None;
+        popup.slot_scales[idx] = 0;
+    }
+
+    // Separate back-buffer raster damage (diff against what is currently inside
+    // `slot[idx]`) from compositor surface damage (already computed against the
+    // front buffer `slot[prev_attached]`). Reuse `surface_damage` directly when
+    // `idx == prev_attached` to avoid a redundant `diff_scene_damage` pass.
+    let surface_damage = (!acq.fresh_pool).then_some(pre_surface_damage).flatten();
+    let raster_damage = if !acq.fresh_buffer && popup.slot_scales[idx] == popup.scale {
+        if idx == prev_attached {
+            surface_damage.clone()
+        } else {
+            popup.slot_scenes[idx]
+                .as_ref()
+                .and_then(|prev| diff_scene_damage(prev, scene))
+        }
+    } else {
+        None
+    };
 
     let slot = popup.halves[idx].as_ref().expect("acquired half populated");
     let (offset, byte_len) = (slot.offset, slot.byte_len);
     let mmap = popup.pool.as_mut().expect("pool initialized").mmap();
-    rasterize_scene(scene, fonts, popup.scale, &mut mmap[offset..offset + byte_len]);
+    let frame_buf = &mut mmap[offset..offset + byte_len];
+
+    if let Some(ref rects) = raster_damage {
+        if !rects.is_empty() {
+            rasterize_scene_regions(scene, fonts, popup.scale, frame_buf, rects);
+        }
+    } else {
+        rasterize_scene(scene, fonts, popup.scale, frame_buf);
+    }
 
     slot.free.store(false, Ordering::SeqCst);
     popup.surface.set_buffer_scale(popup.scale as i32);
     popup.surface.attach(Some(&slot.buffer), 0, 0);
-    popup
-        .surface
-        .damage_buffer(0, 0, layout.physical_w as i32, layout.physical_h as i32);
+    if let Some(ref rects) = surface_damage {
+        let s = popup.scale as i32;
+        for r in rects {
+            popup.surface.damage_buffer(
+                r.x.saturating_mul(s),
+                r.y.saturating_mul(s),
+                (r.w as i32).saturating_mul(s),
+                (r.h as i32).saturating_mul(s),
+            );
+        }
+    } else {
+        popup
+            .surface
+            .damage_buffer(0, 0, layout.physical_w as i32, layout.physical_h as i32);
+    }
     if request_frame && !popup.frame_cb_armed {
         popup.surface.frame(qh, popup.surface.clone());
         popup.frame_cb_armed = true;
     }
     popup.surface.commit();
+    popup.surface_state_dirty = false;
     popup.attached = idx;
+    popup.slot_scenes[idx] = Some(scene_input.into_owned());
+    popup.slot_scales[idx] = popup.scale;
     Ok(PresentOutcome::Committed {
         slot: idx,
         physical_size: (layout.physical_w, layout.physical_h),
@@ -458,8 +656,14 @@ pub fn destroy_popup_surface(popup: &mut PopupSurface, hooks: &mut SurfaceHooks)
         cb(&popup.surface);
     }
     popup.frame_cb_armed = false;
+    popup.surface_state_dirty = false;
+    popup.slot_scenes = [None, None];
+    popup.slot_scales = [0, 0];
     clear_surface_blur(&mut popup.blur_surface);
-    destroy_all_slots(&mut popup.halves, &mut popup.retired, &mut popup.attached);
+    if let Some(mgr) = popup.blur_mgr.take() {
+        mgr.destroy();
+    }
     popup.surface.attach(None, 0, 0);
     popup.surface.commit();
+    destroy_all_slots(&mut popup.halves, &mut popup.retired, &mut popup.attached);
 }

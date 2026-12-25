@@ -243,3 +243,27 @@ fn plan_and_merge_is_re_runnable() {
         "alias not found: ghost"
     );
 }
+
+#[test]
+fn parse_tolerates_chrome_scalar_roots_and_null_fields() {
+    let json = r#"{
+        "version": 1,
+        "roots": {
+            "sync_transaction_version": "42",
+            "synced": null,
+            "bookmark_bar": {
+                "type": "folder",
+                "name": null,
+                "url": null,
+                "children": [
+                    { "type": "url", "name": "Rust", "url": "https://www.rust-lang.org/", "children": null },
+                    { "type": null, "name": null, "url": null, "children": null }
+                ]
+            }
+        }
+    }"#;
+    let entries = parse(json).expect("Chrome scalar roots and null fields should parse");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].title, "Rust");
+    assert_eq!(entries[0].url, "https://www.rust-lang.org/");
+}

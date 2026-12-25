@@ -25,7 +25,11 @@ pub fn apply_effect(store: &mut Store, effect: &Effect) -> Option<Result<String,
     match effect {
         Effect::AddAlias(def) => {
             let label = alias::label(def);
-            match store.aliases.iter().position(|d| d.name == def.name) {
+            match store
+                .aliases
+                .iter()
+                .position(|d| d.name.eq_ignore_ascii_case(&def.name))
+            {
                 Some(i) => store.aliases[i] = def.clone(),
                 None => store.aliases.push(def.clone()),
             }
@@ -104,12 +108,24 @@ fn resolve(store: &mut Store, effect: Effect) -> (Effect, Option<(bool, String)>
 /// sharing the single atomic `storage::save` persistence path.
 pub fn apply_transition(
     app: &mut App,
-    mut st: settings::Settings,
+    st: settings::Settings,
     store: Store,
     effect: Effect,
     path: &Path,
 ) {
-    app.store = store;
+    apply_transition_opt(app, st, Some(store), effect, path);
+}
+
+fn apply_transition_opt(
+    app: &mut App,
+    mut st: settings::Settings,
+    store_opt: Option<Store>,
+    effect: Effect,
+    path: &Path,
+) {
+    if let Some(store) = store_opt {
+        app.store = store;
+    }
     let (effect, status) = resolve(&mut app.store, effect);
     if status.is_some() {
         st.status = status;
@@ -139,14 +155,13 @@ pub fn apply_transition(
 }
 
 /// Route one key event to the settings page, apply its effect, persist when
-/// the store changed. The store returned by the pure transition replaces
-/// `app.store` wholesale.
+/// the store changed. Avoids cloning `app.store` on non-mutating keys.
 pub fn apply(app: &mut App, key: KeyPress, path: &Path) {
     let Mode::Settings(st) = std::mem::replace(&mut app.mode, Mode::Normal) else {
         return;
     };
-    let (st, store, effect) = settings::handle_key(&st, &app.store, key);
-    apply_transition(app, st, store, effect, path);
+    let (next, store_opt, effect) = settings::handle_key_ref(&st, &app.store, key);
+    apply_transition_opt(app, next, store_opt, effect, path);
 }
 
 #[cfg(test)]

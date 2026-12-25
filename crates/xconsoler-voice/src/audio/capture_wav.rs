@@ -28,19 +28,89 @@ pub fn wav_bytes(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// Strips a canonical 44-byte WAV header; non-RIFF streams pass through unchanged.
+/// Strips a RIFF/WAVE header by walking sub-chunks dynamically until `"data"`;
+/// non-RIFF streams pass through unchanged.
 pub fn strip_wav_header(stream: &[u8]) -> Result<&[u8], String> {
-    let is_wav = stream.len() >= 44
-        && &stream[0..4] == b"RIFF"
-        && &stream[8..12] == b"WAVE"
-        && &stream[36..40] == b"data";
-    if is_wav {
-        Ok(&stream[44..])
-    } else if stream.len() >= 12 && &stream[0..4] == b"RIFF" {
-        Err("RIFF stream without a canonical data chunk at byte 36".to_string())
-    } else {
-        Ok(stream)
+    if stream.len() < 4 || &stream[0..4] != b"RIFF" {
+        return Ok(stream);
     }
+    if stream.len() < 12 || &stream[8..12] != b"WAVE" {
+        return Err("RIFF stream without a WAVE header".to_string());
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= stream.len() {
+        let id = &stream[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            stream[pos + 4],
+            stream[pos + 5],
+            stream[pos + 6],
+            stream[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if id == b"data" {
+            if size > 0 && size != u32::MAX as usize {
+                let end = pos.saturating_add(size).min(stream.len());
+                return Ok(&stream[pos..end]);
+            }
+            return Ok(&stream[pos..]);
+        }
+        let step = size.saturating_add(size & 1);
+        if pos.saturating_add(step) > stream.len() {
+            break;
+        }
+        pos += step;
+    }
+    Err("RIFF/WAVE stream missing data chunk".to_string())
+}
+
+/// Incremental result of scanning a partial/streaming RIFF/WAVE header prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WavHeaderProbe {
+    /// Located the `"data"` chunk payload start at this byte offset.
+    Ready(usize),
+    /// Looks like a RIFF/WAVE header, but more bytes are needed.
+    NeedMore,
+    /// Not a valid RIFF/WAVE header; treat the stream as raw PCM.
+    NotWav,
+}
+
+/// Finds the byte offset right after the `"data"` chunk header (`id + size`) in
+/// a partial/streaming RIFF/WAVE prefix.
+pub fn find_wav_data_offset(buf: &[u8]) -> WavHeaderProbe {
+    if buf.len() < 4 {
+        return WavHeaderProbe::NeedMore;
+    }
+    if &buf[0..4] != b"RIFF" {
+        return WavHeaderProbe::NotWav;
+    }
+    if buf.len() < 12 {
+        return WavHeaderProbe::NeedMore;
+    }
+    if &buf[8..12] != b"WAVE" {
+        return WavHeaderProbe::NotWav;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= buf.len() {
+        let id = &buf[pos..pos + 4];
+        let size = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]])
+            as usize;
+        pos += 8;
+        if id == b"data" {
+            return WavHeaderProbe::Ready(pos);
+        }
+        let step = size.saturating_add(size & 1);
+        if step > 16 * 1024 {
+            return WavHeaderProbe::NotWav;
+        }
+        let Some(next) = pos.checked_add(step) else {
+            return WavHeaderProbe::NotWav;
+        };
+        if next > buf.len() {
+            return WavHeaderProbe::NeedMore;
+        }
+        pos = next;
+    }
+    WavHeaderProbe::NeedMore
 }
 
 #[cfg(test)]
@@ -65,6 +135,26 @@ mod tests {
         let mut broken = vec![0u8; 44];
         broken[0..4].copy_from_slice(b"RIFF");
         assert!(strip_wav_header(&broken).is_err());
+
+        // Non-canonical WAV with an extra LIST chunk before `data`.
+        let mut with_list = Vec::new();
+        with_list.extend_from_slice(b"RIFF");
+        with_list.extend_from_slice(&64u32.to_le_bytes());
+        with_list.extend_from_slice(b"WAVE");
+        with_list.extend_from_slice(b"fmt ");
+        with_list.extend_from_slice(&16u32.to_le_bytes());
+        with_list.extend_from_slice(&[0u8; 16]);
+        with_list.extend_from_slice(b"LIST");
+        with_list.extend_from_slice(&4u32.to_le_bytes());
+        with_list.extend_from_slice(b"INFO");
+        with_list.extend_from_slice(b"data");
+        with_list.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+        with_list.extend_from_slice(&pcm);
+        // Trailing metadata chunk after `data` must be excluded from PCM.
+        with_list.extend_from_slice(b"LIST");
+        with_list.extend_from_slice(&4u32.to_le_bytes());
+        with_list.extend_from_slice(b"TAIL");
+        assert_eq!(strip_wav_header(&with_list).unwrap(), pcm.as_slice());
     }
 
     #[test]

@@ -11,87 +11,285 @@
 //! ASCII input passes through unchanged, so `QQ音乐` spells `qqyl` / `qqyy`
 //! and mixed names stay predictable.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-
 use super::pinyin_table::GROUPS;
 
 /// How many acronym variants a single name may produce before the tail is
 /// dropped. Reached only by pathological names built from many heteronyms.
 const MAX_VARIANTS: usize = 128;
 
+const CJK_START: u32 = 0x4E00;
+const CJK_END: u32 = 0x9FFF;
+const CJK_LEN: usize = (CJK_END - CJK_START + 1) as usize;
+
+/// Compile-time dense lookup table for all 20,992 CJK Unified Ideographs
+/// (`U+4E00..=U+9FFF`). Zero startup hashing, zero heap allocation, single
+/// array load per character.
+static PINYIN_MASK: [u32; CJK_LEN] = build_mask_table();
+
+/// Compact 20.5 KB L1-resident fast table for single-reading CJK Unified
+/// Ideographs (`U+4E00..=U+9FFF`): `0` = unmapped, `1..=26` = single letter
+/// `'a' + v - 1`, `27` = heteronym fallback to [`PINYIN_MASK`].
+static PINYIN_FAST: [u8; CJK_LEN] = build_fast_table();
+
+const fn build_fast_table() -> [u8; CJK_LEN] {
+    let mut table = [0u8; CJK_LEN];
+    let mut i = 0usize;
+    while i < CJK_LEN {
+        let m = PINYIN_MASK[i];
+        if m != 0 {
+            if (m & (m - 1)) == 0 {
+                table[i] = (m.trailing_zeros() as u8) + 1;
+            } else {
+                table[i] = 27;
+            }
+        }
+        i += 1;
+    }
+    table
+}
+const fn decode_utf8_at(bytes: &[u8], i: usize) -> (u32, usize) {
+    let b0 = bytes[i] as u32;
+    if b0 < 0x80 {
+        (b0, 1)
+    } else if b0 < 0xE0 {
+        let b1 = (bytes[i + 1] & 0x3F) as u32;
+        (((b0 & 0x1F) << 6) | b1, 2)
+    } else if b0 < 0xF0 {
+        let b1 = (bytes[i + 1] & 0x3F) as u32;
+        let b2 = (bytes[i + 2] & 0x3F) as u32;
+        (((b0 & 0x0F) << 12) | (b1 << 6) | b2, 3)
+    } else {
+        let b1 = (bytes[i + 1] & 0x3F) as u32;
+        let b2 = (bytes[i + 2] & 0x3F) as u32;
+        let b3 = (bytes[i + 3] & 0x3F) as u32;
+        (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3, 4)
+    }
+}
+
+const fn build_mask_table() -> [u32; CJK_LEN] {
+    let mut table = [0u32; CJK_LEN];
+    let mut g = 0;
+    while g < GROUPS.len() {
+        let (letter, chars) = GROUPS[g];
+        let bit = 1u32 << (letter as u32 - 'a' as u32);
+        let bytes = chars.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let (cp, step) = decode_utf8_at(bytes, i);
+            if cp >= CJK_START && cp <= CJK_END {
+                table[(cp - CJK_START) as usize] |= bit;
+            }
+            i += step;
+        }
+        g += 1;
+    }
+    table
+}
+
 /// Initial letters of one character: itself for ASCII letters and digits,
 /// and every reading's first letter for a character in the table.
 ///
 /// Spaces, punctuation and unknown characters yield no letters at all.
+#[allow(dead_code)]
 pub fn initials(character: char) -> Vec<char> {
     if character.is_ascii_alphanumeric() {
         return vec![character.to_ascii_lowercase()];
     }
-    let mask = initial_mask(character);
-    (0..26u32)
-        .filter(|shift| mask & (1 << shift) != 0)
-        .map(|shift| (b'a' + shift as u8) as char)
-        .collect()
-}
-
-/// Every table character with the bits of its readings' initial letters,
-/// built once per process: `GROUPS` strings total tens of kilobytes, and a
-/// desktop scan asks for hundreds of characters, so rescanning them per
-/// lookup dominates the scan's cost.
-fn mask_table() -> &'static HashMap<char, u32> {
-    static TABLE: OnceLock<HashMap<char, u32>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table: HashMap<char, u32> = HashMap::new();
-        for (letter, characters) in GROUPS {
-            let bit = 1 << (*letter as u32 - 'a' as u32);
-            for character in characters.chars() {
-                *table.entry(character).or_insert(0) |= bit;
-            }
-        }
-        table
-    })
+    let mut mask = initial_mask(character);
+    let mut out = Vec::with_capacity(mask.count_ones() as usize);
+    while mask != 0 {
+        let tz = mask.trailing_zeros();
+        out.push((b'a' + tz as u8) as char);
+        mask &= mask - 1;
+    }
+    out
 }
 
 /// Bit `n` set when `character` has a reading starting with `a + n`.
+#[inline]
 pub fn initial_mask(character: char) -> u32 {
-    mask_table().get(&character).copied().unwrap_or(0)
+    let cp = character as u32;
+    if (CJK_START..=CJK_END).contains(&cp) {
+        PINYIN_MASK[(cp - CJK_START) as usize]
+    } else {
+        0
+    }
+}
+
+/// Zero-allocation stack-DFS acronym generator.
+///
+/// Fast-paths the 95% single-reading case directly into a 32-byte stack buffer
+/// without initializing a mask array, and falls back to stack DFS only when a
+/// heteronym character is encountered. Every emitted string is strictly unique
+/// because each position selects a distinct bit from that position's bitmask.
+pub fn for_each_acronym(name: &str, mut f: impl FnMut(&str)) {
+    if name.is_ascii() {
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        for &b in name.as_bytes() {
+            if b.is_ascii_alphanumeric() {
+                if len < buf.len() {
+                    buf[len] = b.to_ascii_lowercase();
+                    len += 1;
+                } else {
+                    let s: String = name
+                        .bytes()
+                        .filter(u8::is_ascii_alphanumeric)
+                        .map(|c| c.to_ascii_lowercase() as char)
+                        .collect();
+                    if s.len() > 1 {
+                        f(&s);
+                    }
+                    return;
+                }
+            }
+        }
+        if len > 1 {
+            // SAFETY: every byte in `buf[..len]` is ASCII alphanumeric.
+            f(unsafe { std::str::from_utf8_unchecked(&buf[..len]) });
+        }
+        return;
+    }
+
+    // Single-pass raw-UTF-8 fast path for single-reading words (no heteronyms, <= 32 chars).
+    // All CJK Unified Ideographs (`U+4E00..=U+9FFF`) are 3-byte UTF-8 (`0xE4..=0xE9`), so
+    // decoding bytes directly skips generic `str::chars()` branching.
+    let bytes = name.as_bytes();
+    let mut fast = [0u8; 32];
+    let mut len = 0usize;
+    let mut i = 0usize;
+    let mut need_multi = false;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            i += 1;
+            if b0.is_ascii_alphanumeric() {
+                if len >= fast.len() {
+                    need_multi = true;
+                    break;
+                }
+                fast[len] = b0.to_ascii_lowercase();
+                len += 1;
+            }
+        } else if (b0 & 0xF0) == 0xE0 {
+            let cp = (((b0 & 0x0F) as u32) << 12)
+                | (((bytes[i + 1] & 0x3F) as u32) << 6)
+                | ((bytes[i + 2] & 0x3F) as u32);
+            i += 3;
+            if (CJK_START..=CJK_END).contains(&cp) {
+                let code = PINYIN_FAST[(cp - CJK_START) as usize];
+                if code == 0 {
+                    continue;
+                }
+                if code == 27 || len >= fast.len() {
+                    need_multi = true;
+                    break;
+                }
+                fast[len] = b'a' + (code - 1);
+                len += 1;
+            }
+        } else if (b0 & 0xE0) == 0xC0 {
+            i += 2;
+        } else {
+            i += 4;
+        }
+    }
+    if !need_multi {
+        if len > 1 {
+            // SAFETY: every byte in `fast[..len]` is lowercase ASCII alphanumeric.
+            f(unsafe { std::str::from_utf8_unchecked(&fast[..len]) });
+        }
+        return;
+    }
+
+    for_each_acronym_multi(name, f);
+}
+
+#[cold]
+fn for_each_acronym_multi(name: &str, mut f: impl FnMut(&str)) {
+    const LITERAL_TAG: u32 = 1u32 << 31;
+    let mut stack_masks = [0u32; 64];
+    let mut heap_masks: Vec<u32> = Vec::new();
+    let mut len = 0usize;
+
+    for ch in name.chars() {
+        let item = if ch.is_ascii_alphanumeric() {
+            LITERAL_TAG | (ch.to_ascii_lowercase() as u32)
+        } else {
+            let m = initial_mask(ch);
+            if m == 0 {
+                continue;
+            }
+            m
+        };
+        if heap_masks.is_empty() && len < stack_masks.len() {
+            stack_masks[len] = item;
+            len += 1;
+        } else {
+            if heap_masks.is_empty() {
+                heap_masks.extend_from_slice(&stack_masks[..len]);
+            }
+            heap_masks.push(item);
+            len += 1;
+        }
+    }
+
+    if len <= 1 {
+        return;
+    }
+
+    let masks: &[u32] = if heap_masks.is_empty() {
+        &stack_masks[..len]
+    } else {
+        &heap_masks
+    };
+
+    fn dfs(
+        masks: &[u32],
+        pos: usize,
+        buf: &mut [u8],
+        emitted: &mut usize,
+        f: &mut impl FnMut(&str),
+    ) {
+        if *emitted >= MAX_VARIANTS {
+            return;
+        }
+        if pos == masks.len() {
+            *emitted += 1;
+            // SAFETY: all bytes are lowercase ASCII alphanumerics.
+            f(unsafe { std::str::from_utf8_unchecked(buf) });
+            return;
+        }
+        let m = masks[pos];
+        if (m & (1u32 << 31)) != 0 {
+            buf[pos] = (m & 0xFF) as u8;
+            dfs(masks, pos + 1, buf, emitted, f);
+        } else {
+            let mut rem = m;
+            while rem != 0 && *emitted < MAX_VARIANTS {
+                let tz = rem.trailing_zeros() as u8;
+                rem &= rem - 1;
+                buf[pos] = b'a' + tz;
+                dfs(masks, pos + 1, buf, emitted, f);
+            }
+        }
+    }
+
+    let mut emitted = 0usize;
+    if len <= 64 {
+        let mut buf = [0u8; 64];
+        dfs(masks, 0, &mut buf[..len], &mut emitted, &mut f);
+    } else {
+        let mut buf = vec![0u8; len];
+        dfs(masks, 0, &mut buf, &mut emitted, &mut f);
+    }
 }
 
 /// Every initials acronym `name` can spell, most common readings first.
-///
-/// Once [`MAX_VARIANTS`] is hit the remaining combinations are dropped, so
-/// an acronym is not guaranteed to be listed for absurdly ambiguous input.
-/// Acronyms shorter than two letters are dropped: a one-letter key is noise
-/// in a launcher, where the full name already matches.
 pub fn acronyms(name: &str) -> Vec<String> {
-    let mut variants = vec![String::new()];
-    for character in name.chars() {
-        let letters = initials(character);
-        if letters.is_empty() {
-            continue;
-        }
-        let mut grown = Vec::with_capacity(variants.len() * letters.len());
-        for variant in &variants {
-            for letter in &letters {
-                let mut next = variant.clone();
-                next.push(*letter);
-                grown.push(next);
-            }
-        }
-        grown.truncate(MAX_VARIANTS);
-        variants = grown;
-    }
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut unique: Vec<String> = Vec::new();
-    for variant in variants {
-        if variant.chars().count() > 1 && !seen.contains(&variant) {
-            seen.insert(variant.clone());
-            unique.push(variant);
-        }
-    }
-    unique
+    let mut out = Vec::new();
+    for_each_acronym(name, |s| out.push(s.to_string()));
+    out
 }
 
 #[cfg(test)]

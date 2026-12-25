@@ -2,9 +2,11 @@
 //! parse its JSON tree into URL entries, and turn those into concrete
 //! shortcut rows (`key => url`) on an existing alias.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 
 use crate::alias::AliasDef;
 
@@ -87,6 +89,132 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, String> {
     parse(&json)
 }
 
+#[derive(Deserialize)]
+struct BookmarksFile {
+    #[serde(default, deserialize_with = "de_roots")]
+    roots: BTreeMap<String, BookmarkNode>,
+}
+
+struct MaybeBookmarkNode(Option<BookmarkNode>);
+
+impl<'de> Deserialize<'de> for MaybeBookmarkNode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MaybeVisitor;
+        impl<'de> serde::de::Visitor<'de> for MaybeVisitor {
+            type Value = MaybeBookmarkNode;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bookmark node object or ignored scalar")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                BookmarkNode::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|n| MaybeBookmarkNode(Some(n)))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaybeBookmarkNode(None))
+            }
+        }
+        deserializer.deserialize_any(MaybeVisitor)
+    }
+}
+
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn de_roots<'de, D>(deserializer: D) -> Result<BTreeMap<String, BookmarkNode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RootsVisitor;
+    impl<'de> serde::de::Visitor<'de> for RootsVisitor {
+        type Value = BTreeMap<String, BookmarkNode>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("bookmark roots map or ignored value")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, MaybeBookmarkNode(v))) =
+                map.next_entry::<String, MaybeBookmarkNode>()?
+            {
+                if let Some(node) = v {
+                    out.insert(k, node);
+                }
+            }
+            Ok(out)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(BTreeMap::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(BTreeMap::new())
+        }
+    }
+    deserializer.deserialize_any(RootsVisitor)
+}
+
+#[derive(Deserialize)]
+struct BookmarkNode {
+    #[serde(rename = "type", default, deserialize_with = "de_null_default")]
+    kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    children: Vec<BookmarkNode>,
+}
+
 /// Parse the Chrome bookmark tree into entries, in tree order.
 ///
 /// Walks `roots` -> each root -> `children` recursively. `type == "url"`
@@ -95,51 +223,54 @@ pub fn load(path: &Path) -> Result<Vec<Entry>, String> {
 /// non-http(s) URLs are skipped, duplicates by URL keep the first
 /// occurrence, and at most [`MAX_IMPORT`] entries are returned.
 pub fn parse(json: &str) -> Result<Vec<Entry>, String> {
-    let root: serde_json::Value =
+    let file: BookmarksFile =
         serde_json::from_str(json).map_err(|e| format!("invalid bookmarks json: {e}"))?;
-    let mut out = Vec::new();
-    if let Some(roots) = root.get("roots").and_then(|v| v.as_object()) {
-        for node in roots.values() {
-            walk(node, "", &mut out);
+    let mut out = Vec::with_capacity(MAX_IMPORT.min(64));
+    let mut seen: HashSet<String> = HashSet::with_capacity(MAX_IMPORT.min(64));
+    for node in file.roots.values() {
+        walk(node, "", &mut seen, &mut out);
+        if out.len() >= MAX_IMPORT {
+            break;
         }
     }
-    let mut seen = BTreeSet::new();
-    out.retain(|e| seen.insert(e.url.clone()));
-    out.truncate(MAX_IMPORT);
     Ok(out)
 }
 
 /// Recurse into a folder's children, extending `folder` for sub-folders.
-fn walk(node: &serde_json::Value, folder: &str, out: &mut Vec<Entry>) {
-    let Some(children) = node.get("children").and_then(|v| v.as_array()) else {
-        return;
-    };
-    for child in children {
-        let kind = child.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let name = child.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "url" {
-            let url = child
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if is_http(url) {
+fn walk(
+    node: &BookmarkNode,
+    folder: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Entry>,
+) {
+    for child in &node.children {
+        if out.len() >= MAX_IMPORT {
+            return;
+        }
+        if child.kind == "url" {
+            let url = child.url.trim();
+            if is_http(url) && !seen.contains(url) {
+                let owned = url.to_string();
+                seen.insert(owned.clone());
                 out.push(Entry {
-                    title: name.to_string(),
-                    url: url.to_string(),
+                    title: child.name.clone(),
+                    url: owned,
                     folder: folder.to_string(),
                 });
             }
-        } else if kind == "folder" {
-            walk(child, &join_folder(folder, name.trim()), out);
+        } else if child.kind == "folder" {
+            let sub = join_folder(folder, child.name.trim());
+            walk(child, &sub, seen, out);
         }
     }
 }
 
-/// True for `http`/`https` URLs, case-insensitively.
+/// True for `http`/`https` URLs, case-insensitively with zero heap allocation.
+#[inline]
 fn is_http(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    let b = url.as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
 }
 
 /// Parent chain + `name`, skipping blanks; levels are joined with `/`.
@@ -161,21 +292,28 @@ fn join_folder(parent: &str, name: &str) -> String {
 /// Naming order per entry: the plain slug of the title, then `<folder>-<key>`
 /// (folder chain slugified) when that is free, then `<key>-2`, `<key>-3`, ...
 pub fn plan(existing: &BTreeMap<String, String>, entries: &[Entry]) -> Vec<(String, String)> {
-    let mut taken: BTreeSet<String> = existing.keys().cloned().collect();
-    let mut seen: BTreeSet<&str> = existing.values().map(String::as_str).collect();
+    let mut taken: HashSet<String> = existing.keys().cloned().collect();
+    let mut seen: HashSet<&str> = existing.values().map(String::as_str).collect();
     let mut fresh = Vec::new();
     for entry in entries {
         if !seen.insert(entry.url.as_str()) {
             continue; // already imported (or listed twice): leave it alone
         }
         let key = base_key(&entry.title, &entry.url);
-        let folder = slug(&entry.folder);
         let candidate = if !taken.contains(&key) {
-            key.clone()
-        } else if !folder.is_empty() && !taken.contains(&format!("{folder}-{key}")) {
-            format!("{folder}-{key}")
+            key
         } else {
-            numbered(&key, &taken)
+            let folder = slug(&entry.folder);
+            if !folder.is_empty() {
+                let prefixed = format!("{folder}-{key}");
+                if !taken.contains(&prefixed) {
+                    prefixed
+                } else {
+                    numbered(&key, &taken)
+                }
+            } else {
+                numbered(&key, &taken)
+            }
         };
         taken.insert(candidate.clone());
         fresh.push((candidate, entry.url.clone()));
@@ -184,7 +322,7 @@ pub fn plan(existing: &BTreeMap<String, String>, entries: &[Entry]) -> Vec<(Stri
 }
 
 /// First free `<key>-<n>` with `n` counting up from 2.
-fn numbered(key: &str, taken: &BTreeSet<String>) -> String {
+fn numbered(key: &str, taken: &HashSet<String>) -> String {
     (2..)
         .map(|n| format!("{key}-{n}"))
         .find(|c| !taken.contains(c))
@@ -209,18 +347,28 @@ fn base_key(title: &str, url: &str) -> String {
 }
 
 /// Lowercase ASCII slug: runs of characters outside `[a-z0-9._-]` become a
-/// single `-`, which is also trimmed from both ends.
+/// single `-`, collapsing adjacent hyphens and falling back to empty when no
+/// ASCII alphanumeric character survives (so `"百度_一下"` falls back to host).
 fn slug(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars() {
         let c = c.to_ascii_lowercase();
-        if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_') {
             out.push(c);
+        } else if c == '-' {
+            if !out.is_empty() && !out.ends_with(['-', '.']) {
+                out.push('-');
+            }
         } else if !out.is_empty() && !out.ends_with(['-', '.']) {
             out.push('-');
         }
     }
-    out.trim_matches('-').to_string()
+    let trimmed = out.trim_matches(['-', '_', '.']);
+    if trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Host part of an http(s) URL: authority up to the path, without the
@@ -263,12 +411,12 @@ pub fn plan_and_merge(
     path: &Path,
 ) -> Result<usize, String> {
     let entries = load(path)?;
-    let existing = aliases
+    let idx = aliases
         .iter()
-        .find(|d| d.name == target)
-        .map(|d| d.shortcuts.clone())
+        .position(|d| d.name == target)
         .ok_or_else(|| format!("alias not found: {target}"))?;
-    merge_into(aliases, target, &plan(&existing, &entries))
+    let planned = plan(&aliases[idx].shortcuts, &entries);
+    merge_into(aliases, target, &planned)
 }
 
 #[cfg(test)]

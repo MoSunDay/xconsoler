@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::net::http::{self, Post, Url};
 use crate::net::{auth, json};
@@ -27,9 +28,10 @@ pub struct AsrSettings {
 pub const MODEL_AUTO: &str = "auto";
 pub const MODEL_FALLBACK: &str = "Qwen/Qwen3-ASR-1.7B";
 const MODEL_PROBE_TIMEOUT_MS: u64 = 1_500;
+const MODEL_NEG_CACHE_TTL: Duration = Duration::from_secs(30);
 
 fn error_envelope(body: &str) -> Option<String> {
-    let is_error = json::has_key(body, "error")
+    let is_error = json::has_truthy_error_key(body)
         || json::extract_string_field(body, "object").as_deref() == Some("error");
     if !is_error {
         return None;
@@ -48,7 +50,10 @@ pub fn transcribe_with_options_and_cancel(
     options: &AsrRequestOptions<'_>,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<String, String> {
-    let effective = resolve_effective_settings(settings);
+    if should_stop() {
+        return Err("cancelled".to_string());
+    }
+    let effective = resolve_effective_settings(settings, should_stop)?;
     let url: Url = http::parse_url(&effective.endpoint)?;
     let boundary = make_boundary();
     let mut fields = vec![
@@ -129,21 +134,42 @@ pub fn resolve_auto_model(remote: &AsrSettings) -> Result<String, String> {
     pick_audio_model(&ids).ok_or_else(|| "asr models response had no model ids".to_string())
 }
 
-fn auto_model_cache() -> &'static Mutex<Vec<(String, String)>> {
-    static CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+enum CachedAutoModel {
+    Resolved(String),
+    FailedAt(Instant),
+}
+
+fn auto_model_cache() -> &'static Mutex<Vec<(String, CachedAutoModel)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, CachedAutoModel)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn resolve_effective_settings(settings: &AsrSettings) -> Cow<'_, AsrSettings> {
+fn resolve_effective_settings<'a>(
+    settings: &'a AsrSettings,
+    should_stop: &dyn Fn() -> bool,
+) -> Result<Cow<'a, AsrSettings>, String> {
     if !settings.model.trim().eq_ignore_ascii_case(MODEL_AUTO) {
-        return Cow::Borrowed(settings);
+        return Ok(Cow::Borrowed(settings));
+    }
+    if should_stop() {
+        return Err("cancelled".to_string());
     }
     let key = settings.endpoint.trim();
     if let Ok(guard) = auto_model_cache().lock() {
-        if let Some((_, cached)) = guard.iter().find(|(ep, _)| ep == key) {
-            let mut cloned = settings.clone();
-            cloned.model = cached.clone();
-            return Cow::Owned(cloned);
+        if let Some((_, entry)) = guard.iter().find(|(ep, _)| ep == key) {
+            match entry {
+                CachedAutoModel::Resolved(cached) => {
+                    let mut cloned = settings.clone();
+                    cloned.model = cached.clone();
+                    return Ok(Cow::Owned(cloned));
+                }
+                CachedAutoModel::FailedAt(at) if at.elapsed() < MODEL_NEG_CACHE_TTL => {
+                    let mut cloned = settings.clone();
+                    cloned.model = MODEL_FALLBACK.to_string();
+                    return Ok(Cow::Owned(cloned));
+                }
+                CachedAutoModel::FailedAt(_) => {}
+            }
         }
     }
     let resolved = match resolve_auto_model(settings) {
@@ -153,22 +179,34 @@ fn resolve_effective_settings(settings: &AsrSettings) -> Cow<'_, AsrSettings> {
                 .unwrap_or_else(|_| format!("{}/v1/models", settings.endpoint));
             eprintln!("xconsoler-voice: asr model auto -> {model} (from {shown})");
             if let Ok(mut guard) = auto_model_cache().lock() {
-                if !guard.iter().any(|(ep, _)| ep == key) {
-                    guard.push((key.to_string(), model.clone()));
+                if let Some((_, slot)) = guard.iter_mut().find(|(ep, _)| ep == key) {
+                    *slot = CachedAutoModel::Resolved(model.clone());
+                } else {
+                    guard.push((key.to_string(), CachedAutoModel::Resolved(model.clone())));
                 }
             }
             model
         }
         Err(reason) => {
+            if should_stop() {
+                return Err("cancelled".to_string());
+            }
             eprintln!(
                 "xconsoler-voice: asr model auto not resolved ({reason}); using {MODEL_FALLBACK}"
             );
+            if let Ok(mut guard) = auto_model_cache().lock() {
+                if let Some((_, slot)) = guard.iter_mut().find(|(ep, _)| ep == key) {
+                    *slot = CachedAutoModel::FailedAt(Instant::now());
+                } else {
+                    guard.push((key.to_string(), CachedAutoModel::FailedAt(Instant::now())));
+                }
+            }
             MODEL_FALLBACK.to_string()
         }
     };
     let mut cloned = settings.clone();
     cloned.model = resolved;
-    Cow::Owned(cloned)
+    Ok(Cow::Owned(cloned))
 }
 
 fn pick_audio_model(ids: &[String]) -> Option<String> {
@@ -204,24 +242,36 @@ pub fn multipart_body(
     content_type: &str,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::new();
+    let b = boundary.as_bytes();
+    let fields_est: usize = fields
+        .iter()
+        .map(|(k, v)| b.len() + k.len() + v.len() + 64)
+        .sum();
+    let mut out = Vec::with_capacity(
+        fields_est + b.len() * 2 + file_field.len() + filename.len() + content_type.len() + data.len() + 128,
+    );
     for (name, value) in fields {
-        out.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n")
-                .as_bytes(),
-        );
+        out.extend_from_slice(b"--");
+        out.extend_from_slice(b);
+        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"\"\r\n\r\n");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; \
-             filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
+    out.extend_from_slice(b"--");
+    out.extend_from_slice(b);
+    out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+    out.extend_from_slice(file_field.as_bytes());
+    out.extend_from_slice(b"\"; filename=\"");
+    out.extend_from_slice(filename.as_bytes());
+    out.extend_from_slice(b"\"\r\nContent-Type: ");
+    out.extend_from_slice(content_type.as_bytes());
+    out.extend_from_slice(b"\r\n\r\n");
     out.extend_from_slice(data);
-    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out.extend_from_slice(b"\r\n--");
+    out.extend_from_slice(b);
+    out.extend_from_slice(b"--\r\n");
     out
 }
 

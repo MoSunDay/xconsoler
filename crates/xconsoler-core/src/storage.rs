@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use anyhow::Context;
@@ -148,6 +149,11 @@ pub struct Store {
     /// refuses to write, so an older build never downgrades a newer store.
     #[serde(skip)]
     pub from_newer_version: bool,
+    /// Runtime-only, never serialized: [`load`] sets this when the file could
+    /// not be read (e.g. permission denied) or a corrupt file could not be
+    /// moved aside, so [`save`] refuses to overwrite it with an accurate error.
+    #[serde(skip)]
+    pub read_only: bool,
     /// Runtime-only, never serialized: [`load`] records here what it had to
     /// do to the file on disk (currently: move a corrupt store aside) so the
     /// TUI can show a one-time status line. [`crate::state::new`] takes it.
@@ -163,6 +169,7 @@ impl Default for Store {
             history: Vec::new(),
             version: SCHEMA_VERSION,
             from_newer_version: false,
+            read_only: false,
             load_notice: None,
         }
     }
@@ -239,15 +246,27 @@ fn legacy_fallback(path: &Path, legacy: Option<PathBuf>) -> Option<PathBuf> {
 fn load_with_legacy(path: &Path, legacy: Option<&Path>) -> Store {
     let data = match fs::read_to_string(path) {
         Ok(d) => d,
-        Err(_) => return read_fallback(path, legacy),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return read_fallback(path, legacy);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return handle_corrupt_store(path, &err.to_string());
+        }
+        Err(err) => {
+            eprintln!(
+                "xconsoler: could not read {} ({err}); running on read-only defaults",
+                path.display()
+            );
+            return Store {
+                load_notice: Some(format!("could not read {}; running read-only", path.display())),
+                read_only: true,
+                ..Store::default()
+            };
+        }
     };
     match serde_json::from_str::<Store>(&data) {
         Ok(store) => materialize(path, store),
         Err(err) => match declared_version(&data) {
-            // Valid JSON from a newer build whose shape this build cannot
-            // parse: leave it in place instead of renaming it `.corrupt`,
-            // and run on read-only defaults so the exit save cannot clobber
-            // it either.
             Some(version) if version > SCHEMA_VERSION => {
                 eprintln!(
                     "xconsoler: {} was written by a newer xconsoler (store version {}); \
@@ -256,30 +275,38 @@ fn load_with_legacy(path: &Path, legacy: Option<&Path>) -> Store {
                     version
                 );
                 Store {
+                    version,
                     from_newer_version: true,
                     ..Store::default()
                 }
             }
-            _ => {
-                eprintln!(
-                    "xconsoler: {} could not be parsed ({err}); moving it aside",
-                    path.display()
-                );
-                let aside = sibling_path(path, ".corrupt");
-                let moved = fs::rename(path, &aside).is_ok();
-                let store = Store {
-                    load_notice: Some(if moved {
-                        format!("corrupt store moved to {}", aside.display())
-                    } else {
-                        format!("store could not be parsed; kept at {}", path.display())
-                    }),
-                    ..Store::default()
-                };
-                let _ = save(path, &store);
-                store
-            }
+            _ => handle_corrupt_store(path, &err.to_string()),
         },
     }
+}
+
+fn handle_corrupt_store(path: &Path, err: &str) -> Store {
+    eprintln!(
+        "xconsoler: {} could not be parsed ({err}); moving it aside",
+        path.display()
+    );
+    let aside = sibling_path(path, ".corrupt");
+    let moved = fs::rename(path, &aside).is_ok();
+    let store = Store {
+        load_notice: Some(if moved {
+            format!("corrupt store moved to {}", aside.display())
+        } else {
+            format!("store could not be parsed; kept at {}", path.display())
+        }),
+        read_only: !moved,
+        ..Store::default()
+    };
+    // Only seed a fresh file at `path` when the corrupt file was actually moved
+    // aside; otherwise leave the untouched original file intact.
+    if moved {
+        let _ = save(path, &store);
+    }
+    store
 }
 
 /// A store parsed from an existing file at `path`: when the disk version is
@@ -307,7 +334,7 @@ fn read_fallback(path: &Path, legacy: Option<&Path>) -> Store {
         if let Ok(data) = fs::read_to_string(old) {
             if let Ok(store) = serde_json::from_str::<Store>(&data) {
                 let store = accept(store);
-                if !store.from_newer_version {
+                if !store.from_newer_version && !store.read_only {
                     let _ = save(path, &store);
                 }
                 return store;
@@ -379,9 +406,16 @@ fn accept(mut store: Store) -> Store {
 /// [`decode_b64`] falls back to the raw string, so a hand-edited plaintext
 /// value still loads unchanged.
 fn decode_shortcut_values(store: &mut Store) {
+    let mut scratch = Vec::with_capacity(128);
     for def in &mut store.aliases {
         for value in def.shortcuts.values_mut() {
-            *value = decode_b64(value);
+            scratch.clear();
+            if STANDARD.decode_vec(value.as_bytes(), &mut scratch).is_ok() {
+                if let Ok(decoded) = std::str::from_utf8(&scratch) {
+                    value.clear();
+                    value.push_str(decoded);
+                }
+            }
         }
     }
 }
@@ -404,8 +438,10 @@ pub fn trim_history(history: &mut Vec<HistoryEntry>) {
     history.truncate(MAX_HISTORY);
 }
 
-/// Serialize pretty JSON and atomically replace `path` (tmp file + rename).
+/// Serialize pretty JSON via streaming [`std::io::BufWriter`] and atomically
+/// replace `path` (tmp file + rename), avoiding an intermediate JSON `String`.
 pub fn save(path: &Path, store: &Store) -> anyhow::Result<()> {
+    use std::io::Write;
     if store.from_newer_version {
         anyhow::bail!(
             "refusing to overwrite {}: it was written by a newer xconsoler (store version {})",
@@ -413,17 +449,44 @@ pub fn save(path: &Path, store: &Store) -> anyhow::Result<()> {
             store.version
         );
     }
-    let json = serde_json::to_string_pretty(store)?;
+    if store.read_only {
+        anyhow::bail!(
+            "refusing to overwrite {}: store is running read-only",
+            path.display()
+        );
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
     }
-    let tmp = sibling_path(path, ".tmp");
-    fs::write(&tmp, json.as_bytes())
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to move {} into place", tmp.display()))
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = sibling_path(path, &format!(".{}.{}.tmp", std::process::id(), seq));
+    let write_res: anyhow::Result<()> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&tmp)?;
+        let mut writer = std::io::BufWriter::with_capacity(16 * 1024, file);
+        serde_json::to_writer_pretty(&mut writer, store)?;
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to write {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to move {} into place", tmp.display()));
+    }
+    Ok(())
 }
 
 /// Migration helper: seeded defaults first, same-name stored aliases replace
@@ -431,7 +494,10 @@ pub fn save(path: &Path, store: &Store) -> anyhow::Result<()> {
 fn merge_defaults(stored: Vec<AliasDef>) -> Vec<AliasDef> {
     let mut merged = alias::defaults();
     for def in stored {
-        match merged.iter().position(|d| d.name == def.name) {
+        match merged
+            .iter()
+            .position(|d| d.name.eq_ignore_ascii_case(&def.name))
+        {
             Some(i) => merged[i] = def,
             None => merged.push(def),
         }
@@ -464,11 +530,15 @@ pub fn serialize_shortcuts<S>(
 where
     S: serde::Serializer,
 {
-    let encoded: BTreeMap<&str, String> = map
-        .iter()
-        .map(|(key, value)| (key.as_str(), encode_b64(value)))
-        .collect();
-    encoded.serialize(serializer)
+    use serde::ser::SerializeMap;
+    let mut ser_map = serializer.serialize_map(Some(map.len()))?;
+    let mut encoded = String::with_capacity(128);
+    for (key, value) in map {
+        encoded.clear();
+        STANDARD.encode_string(value.as_bytes(), &mut encoded);
+        ser_map.serialize_entry(key, &encoded)?;
+    }
+    ser_map.end()
 }
 
 fn sibling_path(path: &Path, suffix: &str) -> PathBuf {

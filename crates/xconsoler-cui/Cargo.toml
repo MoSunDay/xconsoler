@@ -9,7 +9,6 @@ path = "src/lib.rs"
 
 [dependencies]
 xconsoler-core = { path = "../xconsoler-core", default-features = false }
-fontdb = { version = "0.24", default-features = false, features = ["std"] }
 ab_glyph = "0.2"
 ab_glyph_rasterizer = "0.1"
 

@@ -17,7 +17,7 @@ use xconsoler_core::state::{self, App, Mode};
 
 use crate::views::CuiViewState;
 
-pub use crate::pointer_interaction::apply_pointer;
+pub use crate::pointer_interaction::{apply_pointer, apply_pointer_with_hooks};
 
 /// Result of dispatching one pointer, keyboard, focus, or IPC interaction step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -26,6 +26,10 @@ pub struct PointerOutcome {
     pub dirty: bool,
     /// True when the host should run `Action::Execute` asynchronously.
     pub trigger_execute: bool,
+    /// True when `trigger_execute` came from `QuickSelect` or a candidate row
+    /// click and must launch the highlighted candidate directly via
+    /// `run_resolve::resolve_selected_candidate`.
+    pub execute_selected: bool,
     /// True when the host should dismiss/quit cleanly.
     pub quit: bool,
 }
@@ -78,6 +82,9 @@ pub fn apply_key_press(
     store_path: &Path,
     hooks: &PlatformHooks,
 ) -> PointerOutcome {
+    if !xconsoler_core::input::is_press(&kp) {
+        return PointerOutcome::default();
+    }
     if kp.code == KeyCode::Esc && ime::is_composing(&view.ime) {
         commit_active_preedit(app, view);
         return PointerOutcome {
@@ -109,15 +116,14 @@ pub fn apply_key_press(
         return PointerOutcome {
             dirty: true,
             quit: app.quit,
-            trigger_execute: false,
+            ..PointerOutcome::default()
         };
     }
 
     match action::on_key(app, kp) {
         Action::Execute => PointerOutcome {
-            dirty: false,
             trigger_execute: true,
-            quit: false,
+            ..PointerOutcome::default()
         },
         Action::QuickSelect(n) => {
             if app.palette.is_some() {
@@ -132,30 +138,30 @@ pub fn apply_key_press(
                 PointerOutcome {
                     dirty: true,
                     quit: app.quit,
-                    trigger_execute: false,
+                    ..PointerOutcome::default()
                 }
             } else if n > 0 && usize::from(n - 1) < state::candidates(app).len() {
                 app.cursor = usize::from(n - 1);
                 PointerOutcome {
-                    dirty: false,
                     trigger_execute: true,
-                    quit: false,
+                    execute_selected: true,
+                    ..PointerOutcome::default()
                 }
             } else {
                 PointerOutcome::default()
             }
         }
         Action::Dismiss | Action::Quit | Action::ToggleBar => PointerOutcome {
-            dirty: false,
-            trigger_execute: false,
             quit: true,
+            ..PointerOutcome::default()
         },
+        Action::Nop => PointerOutcome::default(),
         other => {
             core_app::apply_with_hooks(app, other, platform, store_path, hooks, None);
             PointerOutcome {
                 dirty: true,
-                trigger_execute: false,
                 quit: app.quit,
+                ..PointerOutcome::default()
             }
         }
     }
@@ -221,6 +227,7 @@ pub fn apply_ipc_intent(
         IpcResolution::OpenSettings => {
             app.palette = None;
             app.mode = Mode::Settings(Box::new(settings::new_for(platform)));
+            view.ime = ime::cancel_preedit(&view.ime);
             view.scroll_offset = 0;
             PointerOutcome {
                 dirty: true,

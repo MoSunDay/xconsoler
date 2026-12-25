@@ -77,6 +77,3 @@ opt-level = 3
 
 [profile.release.package.ttf-parser]
 opt-level = 3
-
-[profile.release.package.fontdb]
-opt-level = 3

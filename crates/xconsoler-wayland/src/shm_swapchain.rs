@@ -106,6 +106,31 @@ pub(crate) fn destroy_all_slots(
     *attached = usize::MAX;
 }
 
+/// True when at least one SHM half is currently free (or not yet allocated),
+/// allowing callers to skip expensive scene construction/rendering before
+/// acquiring a slot on `Busy` frames.
+pub(crate) fn has_free_half_slot(halves: &[Option<BufferSlot>; 2], attached: usize) -> bool {
+    let free_flags = [
+        halves[0]
+            .as_ref()
+            .is_none_or(|s| s.free.load(Ordering::SeqCst)),
+        halves[1]
+            .as_ref()
+            .is_none_or(|s| s.free.load(Ordering::SeqCst)),
+    ];
+    pick_free_slot(&free_flags, attached).is_some()
+}
+
+/// Result of acquiring a double-buffered SHM half: `slot` index plus whether
+/// the underlying buffer was freshly created/resized (requiring a full redraw
+/// rather than incremental buffer-age=2 damage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcquiredHalf {
+    pub slot: usize,
+    pub fresh_buffer: bool,
+    pub fresh_pool: bool,
+}
+
 /// Acquire a free disjoint SHM half for `layout`, reusing the high-water-mark
 /// `RawPool` across candidate-count height changes without `memfd_create` /
 /// kernel minor page faults or touching the compositor's active half.
@@ -118,17 +143,20 @@ pub(crate) fn acquire_half_slot<D>(
     attached: &mut usize,
     layout: ShmLayout,
     scale: u32,
+    min_hint: (u32, u32),
     shm: &Shm,
     qh: &QueueHandle<D>,
-) -> Result<Option<usize>, String>
+) -> Result<Option<AcquiredHalf>, String>
 where
     D: Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> + 'static,
 {
     reap_retired(retired);
 
-    // Pre-size each disjoint half at least to a full launcher bar at current
-    // HiDPI scale so typing never reallocates RawPool.
-    let min_bar_cap = compute_shm_layout(720, 560, scale).frame_bytes;
+    // Pre-size each disjoint half at least to `min_hint` at current HiDPI
+    // scale so height changes stay inside the existing `RawPool` without
+    // oversizing smaller overlays (e.g. voice pill uses 520x220 vs launcher 720x560).
+    let min_bar_cap = compute_shm_layout(min_hint.0, min_hint.1, scale).frame_bytes;
+    let mut fresh_pool = false;
     if pool.is_none() || layout.frame_bytes > *slot_capacity {
         let new_cap = layout.frame_bytes.max(min_bar_cap).max(4096);
         retire_halves(halves, retired, attached);
@@ -136,6 +164,7 @@ where
             .map_err(|e| format!("wl_shm pool alloc: {e}"))?;
         *pool = Some(fresh);
         *slot_capacity = new_cap;
+        fresh_pool = true;
     }
 
     let free_flags = [
@@ -179,7 +208,11 @@ where
             physical_h: layout.physical_h,
         });
     }
-    Ok(Some(idx))
+    Ok(Some(AcquiredHalf {
+        slot: idx,
+        fresh_buffer: fresh_pool || needs_buf,
+        fresh_pool,
+    }))
 }
 
 pub(crate) fn sync_surface_blur<D>(

@@ -170,36 +170,54 @@ fn cell_width(c: char) -> usize {
 
 /// Display width of `s` in terminal cells (CJK / wide emoji count as 2,
 /// combining marks count as 0). Shared across TUI and CUI width helpers.
+#[inline]
 pub fn display_width(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
     s.chars().map(cell_width).sum()
+}
+
+/// Returns `(byte_end, used_cells)` for the longest whole-char prefix of `s`
+/// whose display width does not exceed `max_width` (zero heap allocation).
+#[inline]
+pub fn truncate_prefix_end(s: &str, max_width: usize) -> (usize, usize) {
+    if s.is_ascii() {
+        let take = s.len().min(max_width);
+        return (take, take);
+    }
+    let mut used = 0usize;
+    for (byte_pos, c) in s.char_indices() {
+        let w = cell_width(c);
+        if used + w > max_width {
+            return (byte_pos, used);
+        }
+        used += w;
+    }
+    (s.len(), used)
 }
 
 /// Truncate `s` to whole characters whose total [`display_width`] never exceeds
 /// `max_width`. A wide char that would cross the boundary is dropped whole.
 pub fn truncate_by_width(s: &str, max_width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for c in s.chars() {
-        let w = cell_width(c);
-        if used + w > max_width {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out
+    let (end, _) = truncate_prefix_end(s, max_width);
+    s[..end].to_string()
 }
 
 /// Truncate `s` to at most `max_width` display cells, appending `…` when cut.
 pub fn truncate_with_ellipsis(s: &str, max_width: usize) -> String {
-    if display_width(s) <= max_width {
+    let (end, _) = truncate_prefix_end(s, max_width);
+    if end == s.len() {
         return s.to_string();
     }
     if max_width == 0 {
         return String::new();
     }
-    let cut = truncate_by_width(s, max_width.saturating_sub(1));
-    format!("{cut}…")
+    let (cut_end, _) = truncate_prefix_end(s, max_width - 1);
+    let mut out = String::with_capacity(cut_end + '…'.len_utf8());
+    out.push_str(&s[..cut_end]);
+    out.push('…');
+    out
 }
 
 /// Right-pad `s` with ASCII spaces so its [`display_width`] reaches at least

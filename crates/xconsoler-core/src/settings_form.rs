@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::input::{is_press, mods_is_empty, KeyCode, KeyPress};
+use crate::input::{is_press, KeyCode, KeyPress};
 #[cfg(test)]
 use crate::input::{key_press, KeyMods};
 
@@ -219,11 +219,11 @@ pub fn handle_key(f: &Form, store: &Store, key: KeyPress) -> (Form, FormOutcome)
         KeyCode::Char('d') if ctrl && !alt => (next, FormOutcome::Quit),
         KeyCode::Esc => (next, FormOutcome::Cancel),
         KeyCode::Enter => advance(f, store),
-        KeyCode::Backspace if mods_is_empty(key.mods) => {
+        KeyCode::Backspace if !ctrl && !alt && !key.mods.super_key => {
             edit_with(&mut next, textedit::backspace);
             (next, FormOutcome::Active)
         }
-        KeyCode::Delete if !ctrl && !alt => {
+        KeyCode::Delete if !ctrl && !alt && !key.mods.super_key => {
             edit_with(&mut next, textedit::delete);
             (next, FormOutcome::Active)
         }
@@ -297,8 +297,8 @@ pub fn handle_key(f: &Form, store: &Store, key: KeyPress) -> (Form, FormOutcome)
             move_caret(&mut next, Motion::End);
             (next, FormOutcome::Active)
         }
-        // Plain chars (ALT-modified ones are the launcher's wake keys).
-        KeyCode::Char(c) if !ctrl && !alt => {
+        // Plain chars (ALT/SUPER-modified ones belong to launcher/OS hotkeys).
+        KeyCode::Char(c) if !ctrl && !alt && !key.mods.super_key => {
             let (input, caret) = textedit::insert(&next.input, next.caret, c);
             next.input = input;
             next.caret = caret;
@@ -374,6 +374,7 @@ fn validate_step(f: &Form, store: &Store) -> Result<(), String> {
             }
         }
         (Purpose::NewAlias(_), 1) => {
+            let mut seen: Vec<&str> = Vec::new();
             for sc in value.split(',') {
                 let sc = sc.trim();
                 if sc.is_empty() {
@@ -382,6 +383,16 @@ fn validate_step(f: &Form, store: &Store) -> Result<(), String> {
                 if !alias::valid_ident(sc) {
                     return Err(format!("invalid trigger: {sc}"));
                 }
+                if sc.eq_ignore_ascii_case(&f.name) {
+                    return Err(format!("trigger duplicates alias name: {sc}"));
+                }
+                if seen.iter().any(|prev| prev.eq_ignore_ascii_case(sc)) {
+                    return Err(format!("duplicate trigger: {sc}"));
+                }
+                if let Some(other) = alias::resolve(&store.aliases, sc) {
+                    return Err(format!("trigger already in use by {}: {sc}", other.name));
+                }
+                seen.push(sc);
             }
             Ok(())
         }

@@ -132,19 +132,28 @@ fn paint_header(
     push_text(&mut scene.ops, pr.x + 6, pty, plat, psz, p.ok, FontRole::Mono);
     lx = pr.x + pr.w as i32 + 10;
 
-    let (cy, _) = center_text_y(fonts, rect, psz, FontRole::Mono);
-    push_text(&mut scene.ops, lx, cy, format!("{alias_count} aliases"), psz, p.text_muted, FontRole::Mono);
-
     let right_edge = rect.x + rect.w as i32 - 4;
     let back_r = paint_header_btn(
         scene, right_edge, rect, "[← Esc 返回]", view.hover == Some(HitTarget::SettingsBack),
         p.text_secondary, fonts, theme,
     );
-    let new_r = paint_header_btn(
-        scene, back_r.x - 8, rect, "[+n 新建别名]", view.hover == Some(HitTarget::SettingsNewAlias),
-        p.accent, fonts, theme,
-    );
-    scene.hits.push(HitZone { rect: new_r, target: HitTarget::SettingsNewAlias });
+    let new_r_opt = if back_r.x > lx + 96 {
+        let r = paint_header_btn(
+            scene, back_r.x - 8, rect, "[+n 新建别名]", view.hover == Some(HitTarget::SettingsNewAlias),
+            p.accent, fonts, theme,
+        );
+        scene.hits.push(HitZone { rect: r, target: HitTarget::SettingsNewAlias });
+        Some(r)
+    } else {
+        None
+    };
+    let count_limit = new_r_opt.map(|r| r.x).unwrap_or(back_r.x);
+    let count_text = format!("{alias_count} aliases");
+    let count_w = font::measure_text(fonts, &count_text, psz, FontRole::Mono) as i32;
+    if lx + count_w + 8 <= count_limit {
+        let (cy, _) = center_text_y(fonts, rect, psz, FontRole::Mono);
+        push_text(&mut scene.ops, lx, cy, count_text, psz, p.text_muted, FontRole::Mono);
+    }
     scene.hits.push(HitZone { rect: back_r, target: HitTarget::SettingsBack });
     scene.ops.push(DrawOp::HLine {
         x: rect.x,

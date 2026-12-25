@@ -3,11 +3,14 @@
 //! The App is a plain data structure; all behaviour lives in free functions
 //! (`crate::action` maps keys, `crate::app` mutates, `crate::render` draws).
 
+use std::cell::RefCell;
+
 use crate::alias::AliasDef;
 use crate::hooks::{AppCandidateMeta, PlatformHooks};
 use crate::keyspec::{self, KeySpec};
 use crate::matcher::{self, Candidate};
 use crate::matcher_app;
+use crate::matcher_app_index;
 use crate::storage::Store;
 
 /// Max history rows on the empty bar (most recent successful runs first).
@@ -127,42 +130,193 @@ pub fn refresh_apps(app: &mut App, hooks: &PlatformHooks) {
 
 /// Inline ghost-completion suffix for the current input and selected candidate.
 pub fn ghost_completion(app: &App) -> Option<String> {
-    let cands = candidates(app);
-    matcher_app::ghost_completion(app, &cands)
+    with_candidates(app, |cands| matcher_app::ghost_completion(app, cands))
 }
 
-/// Ranked candidates for the current input. An empty input lists up to
-/// [`RECENT_LIMIT`] recent history rows; a typed input lists up to
-/// [`CANDIDATE_LIMIT`]. Either way history outranks every shortcut row:
-/// [`matcher::ranked_candidates`] owns that rule, so the empty bar and the
-/// typed bar cannot drift apart.
-pub fn candidates(app: &App) -> Vec<Candidate> {
+struct CandidateCache {
+    input: String,
+    limit: usize,
+    scoped_non_app: bool,
+    hist_fp: u64,
+    alias_fp: u64,
+    apps_fp: u64,
+    out: Vec<Candidate>,
+}
+
+thread_local! {
+    static CAND_CACHE: RefCell<Option<CandidateCache>> = const { RefCell::new(None) };
+}
+
+#[inline(always)]
+fn fold_hist_entry(e: &crate::storage::HistoryEntry) -> u64 {
+    let ib = e.input_b64.as_bytes();
+    (e.alias.as_ptr() as usize as u64)
+        ^ (ib.as_ptr() as usize as u64).rotate_left(17)
+        ^ ((e.alias.len() as u64) << 40)
+        ^ ((ib.len() as u64) << 24)
+        ^ e.ts
+}
+
+#[inline]
+fn history_fingerprint(store: &Store) -> u64 {
+    let seed = (store.history.as_ptr() as usize as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (store.history.len() as u64);
+    let (mut h0, mut h1, mut h2, mut h3) = (
+        seed,
+        seed.rotate_left(13),
+        seed.rotate_left(29),
+        seed.rotate_left(47),
+    );
+    let (chunks, rem) = store.history.as_chunks::<4>();
+    for g in chunks {
+        h0 = h0.rotate_left(7) ^ fold_hist_entry(&g[0]);
+        h1 = h1.rotate_left(7) ^ fold_hist_entry(&g[1]);
+        h2 = h2.rotate_left(7) ^ fold_hist_entry(&g[2]);
+        h3 = h3.rotate_left(7) ^ fold_hist_entry(&g[3]);
+    }
+    let mut h = h0 ^ h1.rotate_left(11) ^ h2.rotate_left(23) ^ h3.rotate_left(37);
+    for e in rem {
+        h = h.rotate_left(7) ^ fold_hist_entry(e);
+    }
+    h
+}
+
+#[inline]
+fn aliases_fingerprint(aliases: &[AliasDef]) -> u64 {
+    let mut h = (aliases.as_ptr() as usize as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
+        ^ (aliases.len() as u64);
+    for d in aliases {
+        let mut v = (d.name.as_ptr() as usize as u64)
+            ^ ((d.name.len() as u64) << 48)
+            ^ ((d.triggers.len() as u64) << 36)
+            ^ ((d.shortcuts.len() as u64) << 16)
+            ^ d.linux
+                .as_deref()
+                .map_or(0u64, |s| (s.as_ptr() as usize as u64) ^ (s.len() as u64))
+                .rotate_left(11)
+            ^ d.macos
+                .as_deref()
+                .map_or(0u64, |s| (s.as_ptr() as usize as u64) ^ (s.len() as u64))
+                .rotate_left(23);
+        for t in &d.triggers {
+            v = v.rotate_left(5) ^ (t.as_ptr() as usize as u64) ^ (t.len() as u64);
+        }
+        // Order-independent wrapping_add breaks serial loop dependency so CPU
+        // out-of-order execution overlaps BTreeMap leaf loads while still
+        // detecting any middle-entry mutation at any map size.
+        let mut sc_sum = 0u64;
+        for (k, val) in &d.shortcuts {
+            sc_sum = sc_sum.wrapping_add(
+                (k.as_ptr() as usize as u64)
+                    ^ (val.as_ptr() as usize as u64).rotate_left(17)
+                    ^ ((k.len() as u64) << 40)
+                    ^ (val.len() as u64),
+            );
+        }
+        v ^= sc_sum.rotate_left(9);
+        h = h.rotate_left(13) ^ v;
+    }
+    h
+}
+
+/// Borrow the cached candidate slice without cloning the `Vec` for internal
+/// read-only queries (`selected`, `ghost_completion`).
+fn with_candidates<R>(app: &App, f: impl FnOnce(&[Candidate]) -> R) -> R {
     let query = app.input.trim();
     // `:`/`/` inputs are command lines (palette or validation), never alias
     // queries: the urls inside shortcut values would otherwise match.
     if query.starts_with('/') || query.starts_with(':') {
-        return Vec::new();
+        return f(&[]);
     }
     let limit = if query.is_empty() {
         RECENT_LIMIT
     } else {
         CANDIDATE_LIMIT
     };
-    // The raw input, not `query`: `<alias> <partial>` needs its space to tell
-    // the alias-scoped shortcut/app rows apart from a plain fuzzy query.
-    matcher::ranked_candidates_with_apps(&app.store, &app.aliases, &app.apps, &app.input, limit)
+    let scoped_non_app = matcher_app::is_scoped_non_app_alias(&app.aliases, &app.input);
+    let hist_fp = history_fingerprint(&app.store);
+    let alias_fp = aliases_fingerprint(&app.aliases);
+    let apps_fp = if scoped_non_app {
+        0
+    } else {
+        matcher_app_index::apps_fingerprint(&app.apps)
+    };
+    CAND_CACHE.with(|cell| {
+        {
+            let borrow = cell.borrow();
+            if let Some(ref cached) = *borrow {
+                if cached.limit == limit
+                    && cached.scoped_non_app == scoped_non_app
+                    && cached.hist_fp == hist_fp
+                    && cached.alias_fp == alias_fp
+                    && cached.apps_fp == apps_fp
+                    && cached.input == app.input
+                {
+                    return f(&cached.out);
+                }
+            }
+        }
+        let out = matcher::ranked_candidates_with_apps_fp(
+            &app.store,
+            &app.aliases,
+            &app.apps,
+            &app.input,
+            limit,
+            (!scoped_non_app).then_some(apps_fp),
+        );
+        let mut slot = cell.borrow_mut();
+        let entry = match slot.as_mut() {
+            Some(c) => {
+                c.input.clear();
+                c.input.push_str(&app.input);
+                c.limit = limit;
+                c.scoped_non_app = scoped_non_app;
+                c.hist_fp = hist_fp;
+                c.alias_fp = alias_fp;
+                c.apps_fp = apps_fp;
+                c.out = out;
+                c
+            }
+            None => slot.insert(CandidateCache {
+                input: app.input.clone(),
+                limit,
+                scoped_non_app,
+                hist_fp,
+                alias_fp,
+                apps_fp,
+                out,
+            }),
+        };
+        f(&entry.out)
+    })
+}
+
+/// Ranked candidate count for the current input (zero allocation via `CAND_CACHE`).
+pub fn candidate_count(app: &App) -> usize {
+    with_candidates(app, <[Candidate]>::len)
+}
+
+/// Ranked candidates for the current input. An empty input lists up to
+/// [`RECENT_LIMIT`] recent history rows; a typed input lists up to
+/// [`CANDIDATE_LIMIT`]. Caches the most recent ranking on the current thread
+/// keyed by `(input, limit, hist_fp, alias_fp, apps_fp)` so repeated
+/// `candidates` / `selected` / `ghost_completion` calls during a single event
+/// or cursor navigation skip redundant re-ranking.
+pub fn candidates(app: &App) -> Vec<Candidate> {
+    with_candidates(app, <[Candidate]>::to_vec)
 }
 
 /// The candidate the cursor points at. An out-of-range cursor falls back to
 /// index 0 so Enter keeps doing something sensible after alias removals.
 pub fn selected(app: &App) -> Option<Candidate> {
-    let cands = candidates(app);
-    let idx = if app.cursor < cands.len() {
-        app.cursor
-    } else {
-        0
-    };
-    cands.get(idx).cloned()
+    with_candidates(app, |cands| {
+        let idx = if app.cursor < cands.len() {
+            app.cursor
+        } else {
+            0
+        };
+        cands.get(idx).cloned()
+    })
 }
 
 #[cfg(test)]

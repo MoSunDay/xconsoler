@@ -93,18 +93,20 @@ pub fn outer_request(pane: &str, want: u16) -> Option<u16> {
 /// string for "was unset". `None` when this tmux has no such option (3.2 and
 /// older pass through always) or when switching it on failed.
 pub fn allow_passthrough(pane: &str) -> Option<String> {
-    let previous = option_value(pane, "allow-passthrough")?;
-    if previous == "on" {
-        return Some(previous);
+    let effective = effective_option_value(pane, "allow-passthrough")?;
+    // Already enabled globally or locally (`on` or tmux 3.3+ `all`): leave
+    // untouched so exit never writes a window-local override or downgrades `all`.
+    if effective == "on" || effective == "all" {
+        return None;
     }
+    let local_previous = local_option_value(pane, "allow-passthrough").unwrap_or_default();
     run(&set_args("-w", pane, &["allow-passthrough", "on"]))?;
-    Some(previous)
+    Some(local_previous)
 }
 
 /// Put the `allow-passthrough` value from [`allow_passthrough`] back: an
 /// explicit value is set again, an empty one unsets the window option, and
-/// `None` (no such option) does nothing. Best effort - the bar is on its way
-/// out, a failing tmux must not turn that into an error.
+/// `None` (already enabled or unsupported) does nothing.
 pub fn restore_passthrough(pane: &str, previous: Option<&str>) {
     let Some(previous) = previous else { return };
     let args = if previous.is_empty() {
@@ -115,14 +117,19 @@ pub fn restore_passthrough(pane: &str, previous: Option<&str>) {
     let _ = run(&args);
 }
 
-/// The window option value as tmux resolves it for `pane`, inherited global
-/// value included. `None` when this tmux does not have the option at all.
-fn option_value(pane: &str, name: &str) -> Option<String> {
+/// Effective window option value (including inherited global value).
+fn effective_option_value(pane: &str, name: &str) -> Option<String> {
     let mut args = vec!["show-options", "-wv", "-A"];
     args.extend(target_args(pane));
     args.push(name);
-    // An option that exists but is unset anywhere prints nothing: not an
-    // error, and the caller turns the empty value into "unset it again".
+    run(&args)
+}
+
+/// Strictly window-local option value (empty when unset locally).
+fn local_option_value(pane: &str, name: &str) -> Option<String> {
+    let mut args = vec!["show-options", "-wv"];
+    args.extend(target_args(pane));
+    args.push(name);
     run(&args)
 }
 

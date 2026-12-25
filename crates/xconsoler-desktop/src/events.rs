@@ -16,15 +16,18 @@ use winit::window::{Window, WindowId, WindowLevel};
 
 use xconsoler_core::app as core_app;
 use xconsoler_core::clipboard;
+use xconsoler_core::ime as core_ime;
 use xconsoler_core::input::{ImeEvent, PointerButton, PointerEvent};
+use xconsoler_core::state::Mode;
+use xconsoler_core::storage;
 use xconsoler_cui::{
-    apply_focus_change, apply_ipc_intent, apply_key_press, apply_paste, apply_pointer,
+    apply_focus_change, apply_ipc_intent, apply_key_press, apply_paste, apply_pointer_with_hooks,
     measure_window_size,
 };
 
 use crate::keys::{is_repeatable_action, translate_winit_key, DesktopKeyAction};
 use crate::runner::{
-    position_top_centered, request_redraw_if_dirty, spawn_async_execute,
+    ensure_fonts_loaded, position_top_centered, request_redraw_if_dirty, spawn_async_execute,
     sync_window_geometry_and_paint, DesktopEvent, HostState,
 };
 
@@ -56,7 +59,7 @@ impl ApplicationHandler<DesktopEvent> for HostState {
             return;
         };
         let win = Arc::new(win);
-        self.scale = win.scale_factor();
+        self.scale = win.scale_factor().max(1.0);
         win.set_ime_allowed(true);
         if self.cfg.overlay_mode {
             position_top_centered(&win, iw, self.cfg.top_margin_px, self.scale);
@@ -74,6 +77,9 @@ impl ApplicationHandler<DesktopEvent> for HostState {
         self.surface = Some(surface);
         self.window = Some(win);
         self.last_requested_logical = (iw, ih);
+        // Join background font discovery right after window + surface creation
+        // so OS window init and font discovery overlap in parallel.
+        let _ = ensure_fonts_loaded(self);
         self.dirty = true;
         request_redraw_if_dirty(self);
     }
@@ -81,6 +87,7 @@ impl ApplicationHandler<DesktopEvent> for HostState {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopEvent) {
         match event {
             DesktopEvent::Ipc(req) => {
+                let was_composing = core_ime::is_composing(&self.view.ime);
                 let out = apply_ipc_intent(
                     &mut self.app,
                     &mut self.view,
@@ -88,6 +95,12 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     self.cfg.platform,
                     self.quit_code.is_some(),
                 );
+                if was_composing && !core_ime::is_composing(&self.view.ime) {
+                    if let Some(win) = self.window.as_ref() {
+                        win.set_ime_allowed(false);
+                        win.set_ime_allowed(true);
+                    }
+                }
                 if out.dirty {
                     self.dirty = true;
                 }
@@ -102,13 +115,28 @@ impl ApplicationHandler<DesktopEvent> for HostState {
             }
             DesktopEvent::Exec(done) => {
                 self.exec_in_flight = false;
-                self.app.store = done.store;
-                self.app.aliases = done.aliases;
+                if let Some(store) = done.full_store {
+                    self.app.store = store;
+                } else if let Some(entry) = done.recorded_history {
+                    self.app
+                        .store
+                        .history
+                        .retain(|h| !(h.alias == entry.alias && h.input_b64 == entry.input_b64));
+                    self.app.store.history.insert(0, entry);
+                    storage::trim_history(&mut self.app.store.history);
+                }
+                if let Some(aliases) = done.full_aliases {
+                    self.app.aliases = aliases;
+                }
                 self.app.status = done.status;
-                if done.clear_input {
+                if done.clear_input
+                    && matches!(self.app.mode, Mode::Normal)
+                    && self.app.input == done.executed_input
+                {
                     self.app.input.clear();
                     self.app.caret = 0;
                     self.app.cursor = 0;
+                    self.view.scroll_offset = 0;
                 }
                 self.dirty = true;
                 if done.quit {
@@ -139,6 +167,11 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                         &self.cfg.hooks,
                     )
                 {
+                    xconsoler_cui::views::sync_scroll_offset(
+                        &self.app,
+                        &mut self.view,
+                        &self.cfg.theme,
+                    );
                     self.dirty = true;
                 }
             }
@@ -158,7 +191,18 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 event_loop.exit();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale = scale_factor;
+                self.scale = scale_factor.max(1.0);
+                self.last_ime_rect = None;
+                if self.cfg.overlay_mode {
+                    if let Some(win) = self.window.as_ref() {
+                        position_top_centered(
+                            win,
+                            self.last_requested_logical.0,
+                            self.cfg.top_margin_px,
+                            self.scale,
+                        );
+                    }
+                }
                 self.dirty = true;
                 request_redraw_if_dirty(self);
             }
@@ -178,14 +222,31 @@ impl ApplicationHandler<DesktopEvent> for HostState {
             WindowEvent::Focused(has_focus) => {
                 let had = self.had_focus;
                 self.had_focus = has_focus;
-                let dismiss_on_blur = self.cfg.close_on_focus_loss || self.cfg.overlay_mode;
+                if has_focus {
+                    self.ime_committed_on_disable = false;
+                } else if self.ime_committed_on_disable {
+                    self.ime_committed_on_disable = false;
+                    return;
+                }
+                let was_composing = core_ime::is_composing(&self.view.ime);
                 let out = apply_focus_change(
                     &mut self.app,
                     &mut self.view,
                     had,
                     has_focus,
-                    dismiss_on_blur,
+                    self.cfg.close_on_focus_loss,
                 );
+                if was_composing && !core_ime::is_composing(&self.view.ime) {
+                    if let Some(win) = self.window.as_ref() {
+                        win.set_ime_allowed(false);
+                        win.set_ime_allowed(true);
+                    }
+                    xconsoler_cui::views::sync_scroll_offset(
+                        &self.app,
+                        &mut self.view,
+                        &self.cfg.theme,
+                    );
+                }
                 if out.dirty {
                     self.dirty = true;
                 }
@@ -197,6 +258,29 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 request_redraw_if_dirty(self);
             }
             WindowEvent::Ime(ime_ev) => {
+                if matches!(ime_ev, Ime::Disabled) && core_ime::is_composing(&self.view.ime) {
+                    let (next_ime, committed) = core_ime::take_commit(&self.view.ime, None);
+                    self.view.ime = next_ime;
+                    if !committed.is_empty() {
+                        self.ime_committed_on_disable = true;
+                        let _ = core_app::apply_ime(
+                            &mut self.app,
+                            &core_ime::ImeState::default(),
+                            &ImeEvent::Commit(committed),
+                        );
+                        xconsoler_cui::views::sync_scroll_offset(
+                            &self.app,
+                            &mut self.view,
+                            &self.cfg.theme,
+                        );
+                    }
+                    self.dirty = true;
+                    request_redraw_if_dirty(self);
+                    return;
+                }
+                if matches!(ime_ev, Ime::Enabled | Ime::Preedit(_, _) | Ime::Commit(_)) {
+                    self.ime_committed_on_disable = false;
+                }
                 let mapped = match ime_ev {
                     Ime::Preedit(text, cursor) if !text.is_empty() => {
                         Some(ImeEvent::Preedit { text, cursor })
@@ -210,12 +294,20 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     let committed = matches!(&ev, ImeEvent::Commit(s) if !s.is_empty());
                     if next != self.view.ime || committed {
                         self.view.ime = next;
+                        if committed {
+                            xconsoler_cui::views::sync_scroll_offset(
+                                &self.app,
+                                &mut self.view,
+                                &self.cfg.theme,
+                            );
+                        }
                         self.dirty = true;
                         request_redraw_if_dirty(self);
                     }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.ime_committed_on_disable = false;
                 let unmod = event.key_without_modifiers();
                 if let Some(act) = translate_winit_key(
                     &event.logical_key,
@@ -229,15 +321,23 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     match act {
                         DesktopKeyAction::Paste => {
                             if !self.paste_in_flight {
-                                self.paste_in_flight = true;
                                 let proxy = self.proxy.clone();
-                                std::thread::spawn(move || {
-                                    let text = clipboard::read_text().unwrap_or_default();
-                                    let _ = proxy.send_event(DesktopEvent::PasteReady(text));
-                                });
+                                let spawned = std::thread::Builder::new()
+                                    .name("xc-paste".to_string())
+                                    .spawn(move || {
+                                        let text = std::panic::catch_unwind(|| {
+                                            clipboard::read_text().unwrap_or_default()
+                                        })
+                                        .unwrap_or_default();
+                                        let _ = proxy.send_event(DesktopEvent::PasteReady(text));
+                                    });
+                                if spawned.is_ok() {
+                                    self.paste_in_flight = true;
+                                }
                             }
                         }
                         DesktopKeyAction::Key(kp) => {
+                            let was_composing = core_ime::is_composing(&self.view.ime);
                             let out = apply_key_press(
                                 &mut self.app,
                                 &mut self.view,
@@ -246,11 +346,22 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                                 &self.cfg.store_path,
                                 &self.cfg.hooks,
                             );
+                            if was_composing && !core_ime::is_composing(&self.view.ime) {
+                                if let Some(win) = self.window.as_ref() {
+                                    win.set_ime_allowed(false);
+                                    win.set_ime_allowed(true);
+                                }
+                            }
+                            xconsoler_cui::views::sync_scroll_offset(
+                                &self.app,
+                                &mut self.view,
+                                &self.cfg.theme,
+                            );
                             if out.dirty {
                                 self.dirty = true;
                             }
                             if out.trigger_execute {
-                                spawn_async_execute(self);
+                                spawn_async_execute(self, out.execute_selected);
                             }
                             if out.quit {
                                 self.quit_code = Some(0);
@@ -263,17 +374,23 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let lp = position.to_logical::<f32>(self.scale);
-                self.cursor_logical = (lp.x, lp.y);
-                let out = apply_pointer(
+                let scale_int = (self.scale.round() as u32).clamp(1, 4) as f32;
+                let (lx, ly) = (position.x as f32 / scale_int, position.y as f32 / scale_int);
+                self.cursor_logical = (lx, ly);
+                let _ = ensure_fonts_loaded(self);
+                let Some(fonts) = self.fonts.as_ref() else {
+                    return;
+                };
+                let out = apply_pointer_with_hooks(
                     &mut self.app,
                     &mut self.view,
                     &self.scene,
-                    &self.fonts,
+                    fonts,
                     &self.cfg.theme,
-                    PointerEvent::Move { x: lp.x, y: lp.y },
+                    PointerEvent::Move { x: lx, y: ly },
                     self.cfg.platform,
                     &self.cfg.store_path,
+                    &self.cfg.hooks,
                 );
                 if out.dirty {
                     self.dirty = true;
@@ -281,46 +398,68 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                let out = apply_pointer(
+                let _ = ensure_fonts_loaded(self);
+                let Some(fonts) = self.fonts.as_ref() else {
+                    return;
+                };
+                let out = apply_pointer_with_hooks(
                     &mut self.app,
                     &mut self.view,
                     &self.scene,
-                    &self.fonts,
+                    fonts,
                     &self.cfg.theme,
                     PointerEvent::Leave,
                     self.cfg.platform,
                     &self.cfg.store_path,
+                    &self.cfg.hooks,
                 );
                 if out.dirty {
                     self.dirty = true;
                     request_redraw_if_dirty(self);
                 }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
+                let mapped_btn = match button {
+                    MouseButton::Left => Some(PointerButton::Left),
+                    MouseButton::Right => Some(PointerButton::Right),
+                    MouseButton::Middle => Some(PointerButton::Middle),
+                    _ => None,
+                };
+                let Some(btn) = mapped_btn else {
+                    return;
+                };
                 let (x, y) = self.cursor_logical;
-                let out = apply_pointer(
+                let pev = match state {
+                    ElementState::Pressed => PointerEvent::Down { button: btn, x, y },
+                    ElementState::Released => PointerEvent::Up { button: btn, x, y },
+                };
+                let was_composing = core_ime::is_composing(&self.view.ime);
+                let _ = ensure_fonts_loaded(self);
+                let Some(fonts) = self.fonts.as_ref() else {
+                    return;
+                };
+                let out = apply_pointer_with_hooks(
                     &mut self.app,
                     &mut self.view,
                     &self.scene,
-                    &self.fonts,
+                    fonts,
                     &self.cfg.theme,
-                    PointerEvent::Down {
-                        button: PointerButton::Left,
-                        x,
-                        y,
-                    },
+                    pev,
                     self.cfg.platform,
                     &self.cfg.store_path,
+                    &self.cfg.hooks,
                 );
+                if was_composing && !core_ime::is_composing(&self.view.ime) {
+                    if let Some(win) = self.window.as_ref() {
+                        win.set_ime_allowed(false);
+                        win.set_ime_allowed(true);
+                    }
+                }
                 if out.dirty {
                     self.dirty = true;
                 }
                 if out.trigger_execute {
-                    spawn_async_execute(self);
+                    spawn_async_execute(self, out.execute_selected);
                 }
                 if out.quit {
                     self.quit_code = Some(0);
@@ -337,11 +476,15 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     }
                 };
                 let (x, y) = self.cursor_logical;
-                let out = apply_pointer(
+                let _ = ensure_fonts_loaded(self);
+                let Some(fonts) = self.fonts.as_ref() else {
+                    return;
+                };
+                let out = apply_pointer_with_hooks(
                     &mut self.app,
                     &mut self.view,
                     &self.scene,
-                    &self.fonts,
+                    fonts,
                     &self.cfg.theme,
                     PointerEvent::Scroll {
                         delta_x: 0.0,
@@ -352,6 +495,7 @@ impl ApplicationHandler<DesktopEvent> for HostState {
                     },
                     self.cfg.platform,
                     &self.cfg.store_path,
+                    &self.cfg.hooks,
                 );
                 if out.dirty {
                     self.dirty = true;

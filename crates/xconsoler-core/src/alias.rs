@@ -228,7 +228,7 @@ pub fn set_shortcut(
     key: &str,
     value: &str,
 ) -> Result<Option<String>, String> {
-    match user.iter_mut().find(|d| d.name == name) {
+    match user.iter_mut().find(|d| d.name.eq_ignore_ascii_case(name)) {
         Some(def) => Ok(def.shortcuts.insert(key.to_string(), value.to_string())),
         None => Err(format!("alias not found: {name}")),
     }
@@ -237,7 +237,7 @@ pub fn set_shortcut(
 /// Remove shortcut `key` from user alias `name`. `Err` when the alias is
 /// unknown or does not carry that key.
 pub fn remove_shortcut(user: &mut [AliasDef], name: &str, key: &str) -> Result<(), String> {
-    match user.iter_mut().find(|d| d.name == name) {
+    match user.iter_mut().find(|d| d.name.eq_ignore_ascii_case(name)) {
         Some(def) => match def.shortcuts.remove(key) {
             Some(_) => Ok(()),
             None => Err(format!("no shortcut \"{key}\" on {name}")),
@@ -246,12 +246,9 @@ pub fn remove_shortcut(user: &mut [AliasDef], name: &str, key: &str) -> Result<(
     }
 }
 
-/// Edit shortcut `old_key` of alias `name` in the persisted list: drop
-/// `old_key` when the key changed, then insert `(key, value)` with the same
-/// replace semantics as [`set_shortcut`].
-///
-/// Only `user` is searched: an unknown alias, or one that does not carry
-/// `old_key`, is an error and leaves the list untouched.
+/// Edit shortcut `old_key` of alias `name` in the persisted list: moves
+/// `old_key` to `key` (overwriting `key` if it already exists) and sets its
+/// value to `value`.
 pub fn edit_shortcut(
     user: &mut [AliasDef],
     name: &str,
@@ -259,7 +256,7 @@ pub fn edit_shortcut(
     key: &str,
     value: &str,
 ) -> Result<(), String> {
-    let Some(def) = user.iter_mut().find(|d| d.name == name) else {
+    let Some(def) = user.iter_mut().find(|d| d.name.eq_ignore_ascii_case(name)) else {
         return Err(format!("alias not found: {name}"));
     };
     if !def.shortcuts.contains_key(old_key) {

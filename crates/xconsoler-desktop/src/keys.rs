@@ -42,7 +42,7 @@ pub fn mods_from_winit(m: ModifiersState) -> KeyMods {
         ctrl: m.control_key(),
         alt: m.alt_key(),
         shift: m.shift_key(),
-        super_key: false,
+        super_key: m.super_key(),
     }
 }
 
@@ -82,14 +82,20 @@ pub fn translate_winit_key(
             NamedKey::End => KeyCode::End,
             NamedKey::PageUp => KeyCode::PageUp,
             NamedKey::PageDown => KeyCode::PageDown,
-            NamedKey::Space if !raw_mods.control_key() && !raw_mods.super_key() => {
-                KeyCode::Char(' ')
+            NamedKey::Insert if mods.shift && !mods.ctrl && !mods.alt && !mods.super_key => {
+                return Some(DesktopKeyAction::Paste);
             }
+            NamedKey::Space if !raw_mods.super_key() => KeyCode::Char(' '),
             _ => return None,
         };
         let eff_mods = if code == KeyCode::BackTab {
             KeyMods {
                 shift: false,
+                ..mods
+            }
+        } else if super_only && matches!(named, NamedKey::ArrowLeft | NamedKey::ArrowRight) {
+            KeyMods {
+                super_key: false,
                 ..mods
             }
         } else {
@@ -131,10 +137,39 @@ pub fn translate_winit_key(
         // Ctrl/Alt chords use ASCII lowercase key letter without leaking text.
         if mods.ctrl || mods.alt {
             if is_single && !first.is_control() {
+                if first.is_ascii() {
+                    let lower = first.to_ascii_lowercase();
+                    return Some(DesktopKeyAction::Key(key_press(KeyCode::Char(lower), mods)));
+                }
+                if mods.ctrl {
+                    if let Some(ctrl_ch) = ascii_ctrl_from_text(text) {
+                        if ctrl_ch == 'v' && !mods.alt {
+                            return Some(DesktopKeyAction::Paste);
+                        }
+                        return Some(DesktopKeyAction::Key(key_press(
+                            KeyCode::Char(ctrl_ch),
+                            mods,
+                        )));
+                    }
+                }
                 let lower = first.to_ascii_lowercase();
                 return Some(DesktopKeyAction::Key(key_press(KeyCode::Char(lower), mods)));
             }
             return None;
+        }
+    }
+
+    // Non-Latin XKB Ctrl+<key> fallback when `unmodified_key` was not a Character
+    // or carried a control char in `text` (e.g. `\x03` -> Ctrl+c, `\x16` -> Paste).
+    if mods.ctrl && !raw_mods.super_key() {
+        if let Some(ctrl_ch) = ascii_ctrl_from_text(text) {
+            if ctrl_ch == 'v' && !mods.alt {
+                return Some(DesktopKeyAction::Paste);
+            }
+            return Some(DesktopKeyAction::Key(key_press(
+                KeyCode::Char(ctrl_ch),
+                mods,
+            )));
         }
     }
 
@@ -155,6 +190,15 @@ pub fn translate_winit_key(
     }
 
     None
+}
+
+fn ascii_ctrl_from_text(text: Option<&str>) -> Option<char> {
+    let bytes = text?.as_bytes();
+    if bytes.len() == 1 && (0x01..=0x1a).contains(&bytes[0]) {
+        Some((b'a' + (bytes[0] - 1)) as char)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +275,41 @@ mod tests {
         assert_eq!(
             translate_winit_key(&k_x, &k_x, Some("x"), ModifiersState::SUPER),
             None
+        );
+        // R4 D6: Ctrl+Space, Shift+Insert paste, and non-Latin Ctrl control-char fallback.
+        assert_eq!(
+            translate_winit_key(
+                &Key::Named(NamedKey::Space),
+                &Key::Named(NamedKey::Space),
+                None,
+                ModifiersState::CONTROL
+            ),
+            Some(DesktopKeyAction::Key(key_press(
+                KeyCode::Char(' '),
+                KeyMods::CONTROL
+            )))
+        );
+        assert_eq!(
+            translate_winit_key(
+                &Key::Named(NamedKey::Insert),
+                &Key::Named(NamedKey::Insert),
+                None,
+                ModifiersState::SHIFT
+            ),
+            Some(DesktopKeyAction::Paste)
+        );
+        let k_cyr = Key::Character("с".into());
+        assert_eq!(
+            translate_winit_key(&k_cyr, &k_cyr, Some("\x03"), ModifiersState::CONTROL),
+            Some(DesktopKeyAction::Key(key_press(
+                KeyCode::Char('c'),
+                KeyMods::CONTROL
+            )))
+        );
+        let k_cyr_v = Key::Character("м".into());
+        assert_eq!(
+            translate_winit_key(&k_cyr_v, &k_cyr_v, Some("\x16"), ModifiersState::CONTROL),
+            Some(DesktopKeyAction::Paste)
         );
     }
 }

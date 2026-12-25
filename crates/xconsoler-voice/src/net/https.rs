@@ -10,6 +10,8 @@ use super::http::{Post, Response, Url};
 use super::https_cmd::{build_curl_config, parse_curl_headers, CurlRequest, Method, TempBody};
 
 const READ_POLL: Duration = Duration::from_millis(200);
+const MAX_NON_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 type BodyCallback<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
 
@@ -26,6 +28,7 @@ pub fn get(url: &Url, headers: &[(String, String)], timeout_ms: u64) -> Result<R
         None,
         &mut || false,
     )
+    .map(|(resp, _)| resp)
 }
 
 pub fn post_until(req: &Post, should_stop: &mut dyn FnMut() -> bool) -> Result<Response, String> {
@@ -41,6 +44,7 @@ pub fn post_until(req: &Post, should_stop: &mut dyn FnMut() -> bool) -> Result<R
         None,
         should_stop,
     )
+    .map(|(resp, _)| resp)
 }
 
 pub fn post_stream_until(
@@ -60,6 +64,29 @@ pub fn post_stream_until(
         Some(on_body),
         should_stop,
     )
+    .map(|(resp, _)| resp)
+}
+
+/// Streams raw HTTPS body chunks to `on_body` without buffering a duplicate
+/// UTF-8 copy in memory, returning `(status, content_type)` from `curl -i`.
+pub(super) fn post_stream_raw_until(
+    req: &Post,
+    on_body: &mut dyn FnMut(&[u8]) -> bool,
+    should_stop: &mut dyn FnMut() -> bool,
+) -> Result<(u16, String), String> {
+    run_curl(
+        &CurlRequest {
+            method: Method::Post,
+            url: req.url.to_url_string(),
+            content_type: Some(&req.content_type),
+            headers: &req.headers,
+            body: &req.body,
+            timeout_ms: req.timeout_ms,
+        },
+        Some(on_body),
+        should_stop,
+    )
+    .map(|(resp, ct)| (resp.status, ct))
 }
 
 fn spawn_stdout_reader(
@@ -90,7 +117,20 @@ fn spawn_stdout_reader(
 fn spawn_stderr_reader(mut stderr: std::process::ChildStderr) -> JoinHandle<String> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
-        let _ = stderr.read_to_end(&mut out);
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_STDERR_BYTES.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         String::from_utf8_lossy(&out).trim().to_string()
     })
 }
@@ -114,7 +154,7 @@ fn run_curl(
     req: &CurlRequest<'_>,
     mut on_body: Option<BodyCallback<'_>>,
     should_stop: &mut dyn FnMut() -> bool,
-) -> Result<Response, String> {
+) -> Result<(Response, String), String> {
     let streaming = on_body.is_some();
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms.max(1));
     if should_stop() {
@@ -142,6 +182,7 @@ fn run_curl(
 
     let mut raw_head = Vec::new();
     let mut status: Option<u16> = None;
+    let mut content_type = String::new();
     let mut body = Vec::new();
     let mut stopped = false;
     let mut callback_stopped = false;
@@ -163,14 +204,24 @@ fn run_curl(
                 if status.is_none() {
                     raw_head.extend_from_slice(&chunk);
                     match parse_curl_headers(&raw_head) {
-                        Ok(Some((code, body_start))) => {
+                        Ok(Some((code, ct, body_start))) => {
                             status = Some(code);
+                            content_type = ct;
                             let rest = &raw_head[body_start..];
                             if !rest.is_empty() {
-                                body.extend_from_slice(rest);
-                                if on_body.as_deref_mut().is_some_and(|cb| !cb(rest)) {
-                                    callback_stopped = true;
+                                if let Some(cb) = on_body.as_deref_mut() {
+                                    if !cb(rest) {
+                                        callback_stopped = true;
+                                        break;
+                                    }
+                                } else if body.len().saturating_add(rest.len())
+                                    > MAX_NON_STREAM_BODY_BYTES
+                                {
+                                    io_err =
+                                        Some("http recv: response exceeded 16 MiB cap".to_string());
                                     break;
+                                } else {
+                                    body.extend_from_slice(rest);
                                 }
                             }
                             raw_head.clear();
@@ -181,12 +232,16 @@ fn run_curl(
                             break;
                         }
                     }
-                } else {
-                    body.extend_from_slice(&chunk);
-                    if on_body.as_deref_mut().is_some_and(|cb| !cb(&chunk)) {
+                } else if let Some(cb) = on_body.as_deref_mut() {
+                    if !cb(&chunk) {
                         callback_stopped = true;
                         break;
                     }
+                } else if body.len().saturating_add(chunk.len()) > MAX_NON_STREAM_BODY_BYTES {
+                    io_err = Some("http recv: response exceeded 16 MiB cap".to_string());
+                    break;
+                } else {
+                    body.extend_from_slice(&chunk);
                 }
             }
             Ok(Err(err)) => {
@@ -211,10 +266,13 @@ fn run_curl(
     if stopped || callback_stopped {
         if streaming {
             return match status {
-                Some(code) => Ok(Response {
-                    status: code,
-                    body: String::from_utf8_lossy(&body).to_string(),
-                }),
+                Some(code) => Ok((
+                    Response {
+                        status: code,
+                        body: String::new(),
+                    },
+                    content_type,
+                )),
                 None => Err("http recv: stopped before headers".to_string()),
             };
         }
@@ -233,10 +291,18 @@ fn run_curl(
         return Err(format!("http curl: {detail}"));
     }
     let code = status.ok_or_else(|| "http recv: closed before headers".to_string())?;
-    Ok(Response {
-        status: code,
-        body: String::from_utf8_lossy(&body).to_string(),
-    })
+    let body_text = if streaming {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&body).to_string()
+    };
+    Ok((
+        Response {
+            status: code,
+            body: body_text,
+        },
+        content_type,
+    ))
 }
 
 fn spawn_curl(max_time: &str) -> Result<Child, String> {

@@ -6,6 +6,7 @@
 //! optional host hot-reload signals, and optional scripted `--inject-*` test
 //! timers.
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::registry::RegistryState;
-use smithay_client_toolkit::seat::keyboard::Modifiers;
+use smithay_client_toolkit::seat::keyboard::{Modifiers, RepeatInfo};
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::shell::wlr_layer::LayerShell;
 use smithay_client_toolkit::shm::Shm;
@@ -103,6 +104,13 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         _ => Vec::new(),
     };
 
+    // Overlap system font discovery/mmap on a worker thread with Wayland
+    // socket connection, registry roundtrip, and initial surface commit.
+    let font_loader = config
+        .fonts
+        .take()
+        .map_or_else(|| Some(std::thread::spawn(load_system_fonts)), |_| None);
+
     let conn = Connection::connect_to_env()
         .map_err(|e| format!("failed to connect Wayland display: {e}"))?;
     let (globals, event_queue) =
@@ -125,7 +133,6 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
     if config.initial_settings {
         app.mode = Mode::Settings(Box::new(settings::new_for(config.platform)));
     }
-    let fonts = config.fonts.unwrap_or_else(load_system_fonts);
     let view = default_view_state(config.surface.max_size.0, config.surface.max_size.1);
     let initial = measure_window_size(
         &app,
@@ -154,14 +161,18 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         &qh,
         &mut config.surface_hooks,
     )?;
+    let _ = conn.flush();
+    let fonts = match font_loader {
+        Some(handle) => handle.join().unwrap_or_else(|_| load_system_fonts()),
+        None => config.fonts.unwrap_or_else(load_system_fonts),
+    };
 
     let activation = activation::bind(&globals, &qh);
     let mut ime_driver = ImeDriver::default();
     ime_driver.manager = wl_ime::bind_manager(&globals, &qh);
-    let initial_seat = seat_state.seats().next();
-    if let Some(seat) = initial_seat.as_ref() {
-        wl_ime::attach_seat(&mut ime_driver, seat, &qh);
-    }
+    // Defer seat adoption to `SeatHandler::new_capability` so we bind to the
+    // seat that actually advertises Keyboard/Pointer/Touch instead of an empty
+    // virtual seat.
 
     let mut event_loop: EventLoop<'static, WaylandState> =
         EventLoop::try_new().map_err(|e| format!("calloop init: {e}"))?;
@@ -190,7 +201,7 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         backdrop,
         activation,
         ime_driver,
-        seat: initial_seat,
+        seat: None,
         keyboard: None,
         pointer: None,
         touch: None,
@@ -202,6 +213,12 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         active_touch: None,
         keyboard_focus: false,
         had_keyboard_focus: false,
+        ime_committed_on_leave: false,
+        repeat_info: RepeatInfo::Repeat {
+            rate: NonZeroU32::new(25).expect("non-zero repeat rate"),
+            delay: 350,
+        },
+        pending_exec_snapshot: None,
         app,
         view,
         scene: empty_scene(initial.0, initial.1),
@@ -249,7 +266,9 @@ pub fn run_overlay(mut config: RuntimeConfig) -> Result<i32, String> {
         .insert_source(exec_rx, |ev, _, st| {
             if let ChannelEvent::Msg(done) = ev {
                 st.exec_in_flight = false;
-                async_exec::apply_exec_finished(&mut st.app, done);
+                if async_exec::apply_exec_finished(&mut st.app, done) {
+                    st.view.scroll_offset = 0;
+                }
                 st.dirty = true;
                 if st.app.quit {
                     request_quit(st, 0);

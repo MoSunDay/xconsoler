@@ -9,7 +9,6 @@ use crate::alias::{self, AliasDef};
 use crate::exec;
 use crate::fuzzy;
 use crate::hooks::AppCandidateMeta;
-use crate::launch;
 use crate::matcher_app;
 use crate::storage::Store;
 
@@ -83,64 +82,305 @@ pub fn ranked_candidates_with_apps(
     input: &str,
     limit: usize,
 ) -> Vec<Candidate> {
+    ranked_candidates_with_apps_fp(store, aliases, apps, input, limit, None)
+}
+
+/// Same as [`ranked_candidates_with_apps`], reusing a caller-supplied
+/// precomputed `apps_fp` so `AppSearchIndex` skips a second 500-app scan.
+pub(crate) fn ranked_candidates_with_apps_fp(
+    store: &Store,
+    aliases: &[AliasDef],
+    apps: &[AppCandidateMeta],
+    input: &str,
+    limit: usize,
+    apps_fp: Option<u64>,
+) -> Vec<Candidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let query = input.trim();
     if query.is_empty() {
-        return dedup_by_value(store, aliases, &[], recent_history(store, limit), limit);
+        let all_history: Vec<Candidate> = (0..store.history.len())
+            .map(|idx| Candidate::History { idx })
+            .collect();
+        return dedup_by_value(store, aliases, &[], all_history, limit);
+    }
+    let mut out = Vec::with_capacity(limit);
+    let mut seen: Vec<std::borrow::Cow<'_, str>> = Vec::with_capacity(limit);
+    let mut app_history_targets: Vec<String> = Vec::new();
+    let mut cached_alias_key: Option<&str> = None;
+    let mut cached_alias_def: Option<&AliasDef> = None;
+    let mut cached_label = "";
+    let mut cached_label_ascii = true;
+    let mut cached_label_has_first = false;
+    let mut cached_label_has_last = false;
+    let mut stack_hay = [0u8; 192];
+    let mut heap_hay = String::new();
+    let make_pair = |b: u8| {
+        let lo = b.to_ascii_lowercase();
+        let safe_non_ascii = !matches!(lo, b'k' | b's' | b'i');
+        let up = if lo.is_ascii_lowercase() { lo - 32 } else { lo };
+        (lo, up, safe_non_ascii)
+    };
+    let first_ascii_pair = query
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b < 128)
+        .map(make_pair);
+    let last_ascii_pair = (query.len() >= 2)
+        .then(|| query.as_bytes().last().copied().filter(|&b| b < 128))
+        .flatten()
+        .map(make_pair);
+    let has_ci_byte = |bytes: &[u8], lo: u8, up: u8| -> bool {
+        if lo != up {
+            bytes.iter().any(|&b| (b | 0x20) == lo)
+        } else {
+            bytes.contains(&lo)
+        }
+    };
+    for (idx, entry) in store.history.iter().enumerate() {
+        let (resolved_def, label) = if cached_alias_key == Some(entry.alias.as_str()) {
+            (cached_alias_def, cached_label)
+        } else {
+            let def = alias::resolve(aliases, &entry.alias);
+            let lbl = match def {
+                Some(d) => alias::entry_label(d),
+                None => entry.alias.as_str(),
+            };
+            cached_alias_key = Some(entry.alias.as_str());
+            cached_alias_def = def;
+            cached_label = lbl;
+            cached_label_ascii = lbl.is_ascii();
+            cached_label_has_last = last_ascii_pair
+                .is_some_and(|(lo, up, _)| has_ci_byte(lbl.as_bytes(), lo, up));
+            cached_label_has_first = first_ascii_pair
+                .is_some_and(|(lo, up, _)| has_ci_byte(lbl.as_bytes(), lo, up));
+            (def, lbl)
+        };
+        let inp = entry.input_str();
+        let ib = inp.as_bytes();
+        if let Some((lo, up, safe_non_ascii)) = last_ascii_pair {
+            if !cached_label_has_last
+                && (safe_non_ascii || (cached_label_ascii && inp.is_ascii()))
+                && !has_ci_byte(ib, lo, up)
+            {
+                continue;
+            }
+        }
+        if let Some((lo, up, safe_non_ascii)) = first_ascii_pair {
+            if !cached_label_has_first
+                && (safe_non_ascii || (cached_label_ascii && inp.is_ascii()))
+                && !has_ci_byte(ib, lo, up)
+            {
+                continue;
+            }
+        }
+        let total_len = label.len() + 1 + inp.len();
+        let hay: &str = if total_len <= stack_hay.len() {
+            stack_hay[..label.len()].copy_from_slice(label.as_bytes());
+            stack_hay[label.len()] = b' ';
+            stack_hay[label.len() + 1..total_len].copy_from_slice(ib);
+            // SAFETY: `label`, `' '`, and `inp` are valid UTF-8.
+            unsafe { std::str::from_utf8_unchecked(&stack_hay[..total_len]) }
+        } else {
+            heap_hay.clear();
+            heap_hay.push_str(label);
+            heap_hay.push(' ');
+            heap_hay.push_str(inp);
+            heap_hay.as_str()
+        };
+        if fuzzy::score(query, hay).is_none() {
+            continue;
+        }
+        let val = match resolved_def {
+            Some(def) => exec::resolve_shortcuts_cow(def, inp),
+            None => std::borrow::Cow::Borrowed(inp),
+        };
+        if seen.iter().any(|s| s.as_ref() == val.as_ref()) {
+            continue;
+        }
+        if let Some(def) = resolved_def {
+            if is_app_alias(def) {
+                let target = val.trim().to_lowercase();
+                if !target.is_empty() {
+                    app_history_targets.push(target);
+                }
+            }
+        }
+        seen.push(val);
+        out.push(Candidate::History { idx });
+        if out.len() >= limit {
+            return out;
+        }
     }
 
-    let app_scoped = matcher_app::split_app_alias_query(aliases, input);
-    let scoped = shortcut_candidates(aliases, input, limit);
-    let has_scoped = !scoped.is_empty();
-    let shortcuts = if !has_scoped {
-        if app_scoped.is_some() {
-            Vec::new()
+    let app_scoped = matcher_app::split_app_alias_query_ref(aliases, input);
+    let need = limit.saturating_add(seen.len());
+    let (direct_shortcuts, weak_shortcuts) = if let Some((def, _)) = app_scoped {
+        if def.shortcuts.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
-            fuzzy_shortcuts(aliases, query)
+            (shortcut_candidates(aliases, input, need), Vec::new())
         }
     } else {
-        scoped
+        let scoped = shortcut_candidates(aliases, input, need);
+        if !scoped.is_empty() {
+            (scoped, Vec::new())
+        } else {
+            fuzzy_shortcuts_partitioned(aliases, query, need)
+        }
     };
 
-    let app_hits = if let Some((_, rest)) = app_scoped.as_ref() {
-        matcher_app::rank_apps_scored(apps, rest, limit, true)
+    for c in direct_shortcuts {
+        if out.len() >= limit {
+            return out;
+        }
+        let keep = match value_of(store, aliases, &c) {
+            Some(v) => {
+                if seen.iter().any(|s| s.as_ref() == v.as_str()) {
+                    false
+                } else {
+                    seen.push(std::borrow::Cow::Owned(v));
+                    true
+                }
+            }
+            None => true,
+        };
+        if keep {
+            out.push(c);
+        }
+    }
+    if out.len() >= limit {
+        return out;
+    }
+
+    let app_limit = limit
+        .saturating_add(app_history_targets.len())
+        .saturating_add(seen.len());
+    let app_hits = if let Some((_, rest)) = app_scoped {
+        matcher_app::rank_apps_scored_with_fp(apps, rest, app_limit, true, apps_fp)
     } else if matcher_app::is_scoped_non_app_alias(aliases, input) {
         Vec::new()
     } else {
-        matcher_app::rank_apps_scored(apps, query, limit, false)
+        matcher_app::rank_apps_scored_with_fp(apps, query, app_limit, false, apps_fp)
     };
 
-    let (strong_apps, other_apps): (Vec<_>, Vec<_>) =
-        app_hits.into_iter().partition(|(score, _)| *score >= 4);
-    let q_low = query.to_lowercase();
-    let q_ascii = q_low.is_ascii();
-    let starts_ci = |hay: &str| {
-        if q_ascii && hay.is_ascii() {
-            hay.len() >= q_low.len() && hay.as_bytes()[..q_low.len()].eq_ignore_ascii_case(q_low.as_bytes())
-        } else {
-            hay.to_lowercase().starts_with(&q_low)
+    // Ultra-fast zero-alloc path when no app history targets and no weak shortcuts exist:
+    // `app_hits` is already sorted by score desc, and `out` has `<= limit` items.
+    if app_history_targets.is_empty() && weak_shortcuts.is_empty() {
+        for (_, c) in app_hits {
+            if out.len() >= limit {
+                break;
+            }
+            if let Candidate::App {
+                ref id,
+                ref name,
+                ref source,
+                ..
+            } = c
+            {
+                let unique_src = is_unique_app_source(source);
+                let dup = (unique_src && seen.iter().any(|s| s.as_ref() == source.as_str()))
+                    || out.iter().any(|existing| {
+                        matches!(existing, Candidate::App { id: eid, name: ename, source: esrc, .. }
+                            if eq_ci_str(eid, id)
+                                || eq_ci_str(ename, name)
+                                || (unique_src && esrc == source))
+                    });
+                if dup {
+                    continue;
+                }
+            }
+            out.push(c);
         }
-    };
-    let (direct_shortcuts, weak_shortcuts): (Vec<_>, Vec<_>) = if has_scoped {
-        (shortcuts, Vec::new())
+        return out;
+    }
+
+    let mut seen_apps: HashSet<String> = HashSet::new();
+    if !app_hits.is_empty() && !app_history_targets.is_empty() {
+        for target in &app_history_targets {
+            seen_apps.insert(target.clone());
+            for meta in apps {
+                if app_meta_matches_target(meta, target) {
+                    seen_apps.insert(meta.name.to_lowercase());
+                    seen_apps.insert(meta.id.to_lowercase());
+                    if is_unique_app_source(&meta.source) {
+                        seen_apps.insert(meta.source.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let (strong_apps, other_apps): (Vec<_>, Vec<_>) = if weak_shortcuts.is_empty() {
+        (app_hits, Vec::new())
     } else {
-        shortcuts.into_iter().partition(|c| match c {
-            Candidate::Shortcut { alias, key } => starts_ci(alias) || starts_ci(key),
-            _ => false,
-        })
+        app_hits.into_iter().partition(|(score, _)| *score >= 4)
     };
 
-    dedup_by_value(
-        store,
-        aliases,
-        apps,
-        history_hits(store, aliases, query)
-            .into_iter()
-            .chain(direct_shortcuts)
-            .chain(strong_apps.into_iter().map(|(_, c)| c))
-            .chain(weak_shortcuts)
-            .chain(other_apps.into_iter().map(|(_, c)| c)),
-        limit,
-    )
+    for c in strong_apps
+        .into_iter()
+        .map(|(_, c)| c)
+        .chain(weak_shortcuts)
+        .chain(other_apps.into_iter().map(|(_, c)| c))
+    {
+        if out.len() >= limit {
+            break;
+        }
+        let keep = match &c {
+            Candidate::Shortcut { .. } => match value_of(store, aliases, &c) {
+                Some(v) => {
+                    if seen.iter().any(|s| s.as_ref() == v.as_str()) {
+                        false
+                    } else {
+                        seen.push(std::borrow::Cow::Owned(v));
+                        true
+                    }
+                }
+                None => true,
+            },
+            Candidate::App {
+                id, name, source, ..
+            } => {
+                let id_l = id.to_lowercase();
+                let name_l = name.to_lowercase();
+                let unique_src = is_unique_app_source(source);
+                if seen_apps.contains(&id_l)
+                    || seen_apps.contains(&name_l)
+                    || (unique_src
+                        && (seen_apps.contains(source)
+                            || seen.iter().any(|s| s.as_ref() == source.as_str())))
+                {
+                    false
+                } else {
+                    seen_apps.insert(id_l);
+                    seen_apps.insert(name_l);
+                    if unique_src {
+                        seen_apps.insert(source.clone());
+                        seen.push(std::borrow::Cow::Owned(source.clone()));
+                    }
+                    true
+                }
+            }
+            Candidate::History { .. } => true,
+        };
+        if keep {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[inline]
+fn eq_ci_str(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
+    }
 }
 
 /// The target text a candidate would run: a history entry resolves its
@@ -167,10 +407,38 @@ fn value_of(store: &Store, aliases: &[AliasDef], cand: &Candidate) -> Option<Str
     }
 }
 
-/// True when `def` is an `@native app` alias on either platform.
+/// True when `def` is an `@native app` alias on the active platform.
 fn is_app_alias(def: &AliasDef) -> bool {
-    def.linux.as_deref().is_some_and(launch::is_native)
-        || def.macos.as_deref().is_some_and(launch::is_native)
+    exec::uses_native_app(def, crate::platform::current())
+}
+
+/// Exact same target-resolution predicate as `run::find_app_meta` (`name`, `id`,
+/// `exec_hint`, or `exec_basename`), avoiding false suppression via generic `meta.keys`.
+fn app_meta_matches_target(meta: &AppCandidateMeta, target_lower: &str) -> bool {
+    let eq_low = |s: &str| {
+        if s.is_ascii() && target_lower.is_ascii() {
+            s.eq_ignore_ascii_case(target_lower)
+        } else {
+            s.chars()
+                .flat_map(char::to_lowercase)
+                .eq(target_lower.chars())
+        }
+    };
+    eq_low(&meta.name)
+        || eq_low(&meta.id)
+        || meta.exec_hint.as_deref().is_some_and(|e| {
+            eq_low(e)
+                || crate::hooks::exec_basename(e)
+                    .as_deref()
+                    .is_some_and(eq_low)
+        })
+}
+
+/// True when `source` uniquely identifies a desktop entry or bundle path rather
+/// than a shared generic origin label such as `"desktop"` or `"bench"`.
+#[inline]
+fn is_unique_app_source(source: &str) -> bool {
+    source.contains('/') || source.ends_with(".desktop") || source.ends_with(".app")
 }
 
 /// Keep the first `limit` rows per resolved value and drop duplicates - history
@@ -201,24 +469,13 @@ fn dedup_by_value(
                                 .to_lowercase();
                             if !target.is_empty() {
                                 seen_apps.insert(target.clone());
-                                let ascii = target.is_ascii();
                                 for meta in apps {
-                                    let matched = if ascii {
-                                        meta.name.eq_ignore_ascii_case(&target)
-                                            || meta.id.eq_ignore_ascii_case(&target)
-                                            || meta
-                                                .exec_hint
-                                                .as_deref()
-                                                .is_some_and(|e| e.eq_ignore_ascii_case(&target))
-                                            || meta.keys.iter().any(|k| k == &target)
-                                    } else {
-                                        meta.keys.iter().any(|k| k == &target)
-                                            || meta.name.to_lowercase() == target
-                                    };
-                                    if matched {
+                                    if app_meta_matches_target(meta, &target) {
                                         seen_apps.insert(meta.name.to_lowercase());
                                         seen_apps.insert(meta.id.to_lowercase());
-                                        seen_apps.insert(meta.source.clone());
+                                        if is_unique_app_source(&meta.source) {
+                                            seen_apps.insert(meta.source.clone());
+                                        }
                                     }
                                 }
                             }
@@ -239,16 +496,21 @@ fn dedup_by_value(
             } => {
                 let id_l = id.to_lowercase();
                 let name_l = name.to_lowercase();
+                let unique_src = is_unique_app_source(source);
                 if seen_apps.contains(&id_l)
                     || seen_apps.contains(&name_l)
-                    || seen_apps.contains(source)
+                    || (unique_src && seen_apps.contains(source))
                 {
                     false
                 } else {
                     seen_apps.insert(id_l);
                     seen_apps.insert(name_l);
-                    seen_apps.insert(source.clone());
-                    seen.insert(source.clone())
+                    if unique_src {
+                        seen_apps.insert(source.clone());
+                        seen.insert(source.clone())
+                    } else {
+                        true
+                    }
                 }
             }
         };
@@ -270,72 +532,147 @@ pub fn candidates(
     ranked_candidates(store, aliases, query, limit)
 }
 
-/// The most recent history entries, newest first. An empty bar shows what was
-/// run last, never shortcuts (they come back as soon as a character is typed).
-/// The caller deduplicates equal-value entries, keeping the newest.
-fn recent_history(store: &Store, limit: usize) -> Vec<Candidate> {
-    (0..store.history.len().min(limit))
-        .map(|idx| Candidate::History { idx })
-        .collect()
+#[inline]
+fn push_top_shortcut<'a>(
+    top: &mut Vec<(i32, usize, &'a str, &'a str)>,
+    limit: usize,
+    entry: (i32, usize, &'a str, &'a str),
+) {
+    if limit == 0 {
+        return;
+    }
+    let cmp_entry = |a: &(i32, usize, &str, &str), b: &(i32, usize, &str, &str)| {
+        b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.3.cmp(b.3))
+    };
+    if top.len() == limit && cmp_entry(&entry, &top[limit - 1]) != std::cmp::Ordering::Less {
+        return;
+    }
+    let ins = top
+        .binary_search_by(|probe| cmp_entry(probe, &entry))
+        .unwrap_or_else(|e| e);
+    if ins < limit {
+        top.insert(ins, entry);
+        if top.len() > limit {
+            top.pop();
+        }
+    }
 }
 
-/// History entries fuzzy-matching `query` on `"<entry label> <input>"`, in
-/// store order (newest first). No score sort: recency is the whole point.
-fn history_hits(store: &Store, aliases: &[AliasDef], query: &str) -> Vec<Candidate> {
-    let mut haystack = String::with_capacity(64);
-    store
-        .history
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            let label = match alias::resolve(aliases, &entry.alias) {
-                Some(def) => alias::entry_label(def),
-                None => entry.alias.as_str(),
-            };
-            haystack.clear();
-            haystack.push_str(label);
-            haystack.push(' ');
-            haystack.push_str(entry.input_str());
-            fuzzy::score(query, &haystack).is_some()
-        })
-        .map(|(idx, _)| Candidate::History { idx })
-        .collect()
-}
+/// Bounded Top-K fuzzy shortcuts partitioned directly into `(direct, weak)`
+/// while keeping borrowed slices until the final `<= limit` winners are cloned.
+fn fuzzy_shortcuts_partitioned(
+    aliases: &[AliasDef],
+    query: &str,
+    limit: usize,
+) -> (Vec<Candidate>, Vec<Candidate>) {
+    let q_ascii = query.is_ascii();
+    let q_bytes = query.as_bytes();
+    let q_low_owned = if q_ascii {
+        String::new()
+    } else {
+        query.to_lowercase()
+    };
+    let starts_ci = |hay: &str| {
+        if q_ascii && hay.is_ascii() {
+            hay.len() >= q_bytes.len() && hay.as_bytes()[..q_bytes.len()].eq_ignore_ascii_case(q_bytes)
+        } else if q_ascii {
+            hay.chars()
+                .take(q_bytes.len())
+                .zip(q_bytes.iter())
+                .all(|(c, &b)| c.is_ascii() && (c as u8).eq_ignore_ascii_case(&b))
+                && hay.chars().count() >= q_bytes.len()
+        } else {
+            hay.to_lowercase().starts_with(&q_low_owned)
+        }
+    };
 
-/// Concrete shortcuts fuzzy-matching `query`, by score descending, ties by
-/// alias order then key order. Uncapped: the caller owns the limit.
-fn fuzzy_shortcuts(aliases: &[AliasDef], query: &str) -> Vec<Candidate> {
-    // Reuse one scratch haystack buffer and sort borrowed slices before
-    // cloning only the winning Candidate strings.
-    let mut ranked: Vec<(i32, usize, &str, &str)> = Vec::new();
+    let first_ascii_pair = query.as_bytes().first().copied().filter(|&b| b < 128).map(|b| {
+        let lo = b.to_ascii_lowercase();
+        if lo.is_ascii_lowercase() {
+            (lo, lo - 32)
+        } else {
+            (lo, lo)
+        }
+    });
+    let last_ascii_pair = (query.len() >= 2)
+        .then(|| query.as_bytes().last().copied().filter(|&b| b < 128))
+        .flatten()
+        .map(|b| {
+            let lo = b.to_ascii_lowercase();
+            if lo.is_ascii_lowercase() {
+                (lo, lo - 32)
+            } else {
+                (lo, lo)
+            }
+        });
+    let mut top_direct: Vec<(i32, usize, &str, &str)> = Vec::with_capacity(limit + 1);
+    let mut top_weak: Vec<(i32, usize, &str, &str)> = Vec::with_capacity(limit + 1);
     let mut haystack = String::with_capacity(128);
     for (order, def) in aliases.iter().enumerate() {
         if def.shortcuts.is_empty() {
             continue;
         }
-        let triggers_joined = def.triggers.join(" ");
+        let alias_starts = starts_ci(&def.name);
+        haystack.clear();
+        haystack.push_str(&def.name);
+        haystack.push(' ');
+        for (ti, trig) in def.triggers.iter().enumerate() {
+            if ti > 0 {
+                haystack.push(' ');
+            }
+            haystack.push_str(trig);
+        }
+        haystack.push(' ');
+        let prefix_len = haystack.len();
+        let prefix_ascii = haystack.is_ascii();
+        let prefix_has_first = first_ascii_pair.is_some_and(|(lo, up)| {
+            haystack.as_bytes().iter().any(|&b| b == lo || b == up)
+        });
+        let prefix_has_last = last_ascii_pair.is_some_and(|(lo, up)| {
+            haystack.as_bytes().iter().any(|&b| b == lo || b == up)
+        });
         for (key, value) in &def.shortcuts {
-            haystack.clear();
-            haystack.push_str(&def.name);
-            haystack.push(' ');
-            haystack.push_str(&triggers_joined);
-            haystack.push(' ');
+            if prefix_ascii && key.is_ascii() && value.is_ascii() {
+                if let Some((lo, up)) = last_ascii_pair {
+                    if !prefix_has_last
+                        && !key.as_bytes().iter().any(|&b| b == lo || b == up)
+                        && !value.as_bytes().iter().any(|&b| b == lo || b == up)
+                    {
+                        continue;
+                    }
+                }
+                if let Some((lo, up)) = first_ascii_pair {
+                    if !prefix_has_first
+                        && !key.as_bytes().iter().any(|&b| b == lo || b == up)
+                        && !value.as_bytes().iter().any(|&b| b == lo || b == up)
+                    {
+                        continue;
+                    }
+                }
+            }
+            haystack.truncate(prefix_len);
             haystack.push_str(key);
             haystack.push(' ');
             haystack.push_str(value);
             if let Some(s) = fuzzy::score(query, &haystack) {
-                ranked.push((s, order, def.name.as_str(), key.as_str()));
+                let entry = (s, order, def.name.as_str(), key.as_str());
+                if alias_starts || starts_ci(key) {
+                    push_top_shortcut(&mut top_direct, limit, entry);
+                } else {
+                    push_top_shortcut(&mut top_weak, limit, entry);
+                }
             }
         }
     }
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.3.cmp(b.3)));
-    ranked
-        .into_iter()
-        .map(|(_, _, alias, key)| Candidate::Shortcut {
-            alias: alias.to_string(),
-            key: key.to_string(),
-        })
-        .collect()
+    let to_cands = |v: Vec<(i32, usize, &str, &str)>| -> Vec<Candidate> {
+        v.into_iter()
+            .map(|(_, _, alias, key)| Candidate::Shortcut {
+                alias: alias.to_string(),
+                key: key.to_string(),
+            })
+            .collect()
+    };
+    (to_cands(top_direct), to_cands(top_weak))
 }
 
 /// Concrete-shortcut sub-candidates for a raw input of the form
@@ -357,21 +694,70 @@ pub fn shortcut_candidates(aliases: &[AliasDef], input: &str, limit: usize) -> V
         return Vec::new();
     }
     let partial = rest.trim();
-    let mut scored: Vec<(i32, &String)> = def
-        .shortcuts
-        .keys()
-        .filter_map(|k| {
-            if partial.is_empty() {
-                Some((0, k))
+    if limit == 0 {
+        return Vec::new();
+    }
+    if partial.is_empty() {
+        return def
+            .shortcuts
+            .keys()
+            .take(limit)
+            .map(|k| Candidate::Shortcut {
+                alias: def.name.clone(),
+                key: k.clone(),
+            })
+            .collect();
+    }
+    let first_ascii_pair = partial.as_bytes().first().copied().filter(|&b| b < 128).map(|b| {
+        let lo = b.to_ascii_lowercase();
+        if lo.is_ascii_lowercase() {
+            (lo, lo - 32)
+        } else {
+            (lo, lo)
+        }
+    });
+    let last_ascii_pair = (partial.len() >= 2)
+        .then(|| partial.as_bytes().last().copied().filter(|&b| b < 128))
+        .flatten()
+        .map(|b| {
+            let lo = b.to_ascii_lowercase();
+            if lo.is_ascii_lowercase() {
+                (lo, lo - 32)
             } else {
-                fuzzy::score(partial, k).map(|s| (s, k))
+                (lo, lo)
             }
-        })
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-    scored
-        .into_iter()
-        .take(limit)
+        });
+    let mut top: Vec<(i32, &String)> = Vec::with_capacity(limit + 1);
+    for k in def.shortcuts.keys() {
+        if k.is_ascii() {
+            if let Some((lo, up)) = last_ascii_pair {
+                if !k.as_bytes().iter().any(|&b| b == lo || b == up) {
+                    continue;
+                }
+            }
+            if let Some((lo, up)) = first_ascii_pair {
+                if !k.as_bytes().iter().any(|&b| b == lo || b == up) {
+                    continue;
+                }
+            }
+        }
+        let Some(s) = fuzzy::score(partial, k) else {
+            continue;
+        };
+        if top.len() == limit && (s < top[limit - 1].0 || (s == top[limit - 1].0 && k >= top[limit - 1].1)) {
+            continue;
+        }
+        let ins = top
+            .binary_search_by(|(ps, pk)| s.cmp(ps).then_with(|| pk.cmp(&k)))
+            .unwrap_or_else(|e| e);
+        if ins < limit {
+            top.insert(ins, (s, k));
+            if top.len() > limit {
+                top.pop();
+            }
+        }
+    }
+    top.into_iter()
         .map(|(_, k)| Candidate::Shortcut {
             alias: def.name.clone(),
             key: k.clone(),
@@ -380,382 +766,5 @@ pub fn shortcut_candidates(aliases: &[AliasDef], input: &str, limit: usize) -> V
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::HistoryEntry;
-
-    fn history(alias: &str, input: &str, ts: u64) -> HistoryEntry {
-        HistoryEntry::new(alias, input, ts)
-    }
-
-    fn with_shortcuts() -> Vec<AliasDef> {
-        let mut def = alias::defaults().remove(0); // br (seeded default)
-        def.shortcuts.clear(); // fixture: exactly the shortcuts below
-        def.shortcuts
-            .insert("baidu".to_string(), "https://www.baidu.com".to_string());
-        def.shortcuts
-            .insert("gh".to_string(), "https://github.com".to_string());
-        vec![def]
-    }
-
-    #[test]
-    fn shortcut_candidates_need_a_space_after_the_trigger() {
-        let aliases = with_shortcuts();
-        assert!(
-            shortcut_candidates(&aliases, "br", 8).is_empty(),
-            "bare alias"
-        );
-        assert!(
-            shortcut_candidates(&aliases, "nope x", 8).is_empty(),
-            "unknown head"
-        );
-        assert!(
-            shortcut_candidates(&alias::defaults(), "cd x", 8).is_empty(),
-            "no shortcuts"
-        );
-    }
-
-    #[test]
-    fn shortcut_candidates_list_and_filter_keys() {
-        let aliases = with_shortcuts();
-        assert_eq!(
-            shortcut_candidates(&aliases, "br ", 8),
-            vec![
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "baidu".to_string()
-                },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "gh".to_string()
-                },
-            ],
-            "empty partial lists every key, ties by key order"
-        );
-        assert_eq!(
-            shortcut_candidates(&aliases, "br bai", 8),
-            vec![Candidate::Shortcut {
-                alias: "br".to_string(),
-                key: "baidu".to_string()
-            }]
-        );
-        assert!(
-            shortcut_candidates(&aliases, "br zzz", 8).is_empty(),
-            "no key matches"
-        );
-        assert_eq!(
-            shortcut_candidates(&aliases, "br ", 1).len(),
-            1,
-            "limit applies"
-        );
-    }
-
-    /// Empty input shows the recent history only - no shortcut rows, even
-    /// though the limit would leave room for them. Whitespace counts as
-    /// empty.
-    #[test]
-    fn empty_query_lists_recent_history_only() {
-        let mut store = Store::default();
-        store.history.push(history("br", "a", 2));
-        store.history.push(history("br", "b", 1));
-        let aliases = alias::defaults();
-
-        let out = candidates(&store, &aliases, "   ", 10);
-        assert_eq!(
-            out,
-            vec![Candidate::History { idx: 0 }, Candidate::History { idx: 1 },]
-        );
-        assert!(
-            out.iter().all(|c| !matches!(c, Candidate::Shortcut { .. })),
-            "shortcuts stay out of the empty-input list: {out:?}"
-        );
-    }
-
-    #[test]
-    fn empty_query_without_history_is_empty_even_with_aliases() {
-        let store = Store::default();
-        for query in ["", "  "] {
-            assert_eq!(
-                candidates(&store, &alias::defaults(), query, 10),
-                Vec::new(),
-                "query {query:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_query_limit_one_history_only() {
-        let mut store = Store::default();
-        store.history.push(history("br", "a", 2));
-        store.history.push(history("br", "b", 1));
-        let out = candidates(&store, &alias::defaults(), "", 1);
-        assert_eq!(out, vec![Candidate::History { idx: 0 }]);
-    }
-
-    #[test]
-    fn empty_query_caps_the_recent_history_at_the_limit() {
-        let mut store = Store::default();
-        for i in 0..12 {
-            store.history.push(history("br", &format!("x{i}"), 12 - i));
-        }
-        let out = candidates(&store, &alias::defaults(), "", 10);
-        assert_eq!(out.len(), 10, "limit caps the recent list: {out:?}");
-        assert_eq!(out[0], Candidate::History { idx: 0 }, "newest first");
-        assert_eq!(out[9], Candidate::History { idx: 9 });
-    }
-
-    #[test]
-    fn newer_history_outranks_older_and_shortcuts() {
-        let mut store = Store::default();
-        store.history.push(history("br", "newest", 20));
-        store.history.push(history("br", "older", 10));
-        let out = candidates(&store, &alias::defaults(), "br", 10);
-        assert_eq!(
-            out,
-            vec![
-                Candidate::History { idx: 0 },
-                Candidate::History { idx: 1 },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "baidu".to_string()
-                },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "gm".to_string()
-                },
-            ]
-        );
-    }
-
-    /// History order wins over fuzzy score: the older `gm` entry scores a
-    /// prefix bonus, yet the newer `br gm` entry is emitted first.
-    #[test]
-    fn newer_history_beats_higher_fuzzy_score() {
-        let mut store = Store::default();
-        store.history.push(history("br", "gm", 2));
-        store.history.push(history("gm", "x", 1));
-        let out = candidates(&store, &alias::defaults(), "gm", 10);
-        // The `gm` key row resolves to the same target as `br gm`: dedup
-        // drops it, history order is the whole list.
-        assert_eq!(
-            out,
-            vec![Candidate::History { idx: 0 }, Candidate::History { idx: 1 }]
-        );
-    }
-
-    /// Shortcuts only fill the slots history leaves: with one matching
-    /// history entry, `limit = 1` hides them and `limit = 2` shows the first.
-    #[test]
-    fn shortcuts_only_fill_the_slots_history_leaves() {
-        let mut store = Store::default();
-        store.history.push(history("br", "baidu", 1));
-        let aliases = alias::defaults();
-
-        assert_eq!(
-            candidates(&store, &aliases, "br", 1),
-            vec![Candidate::History { idx: 0 }]
-        );
-        // The `baidu` key row resolves to the same target as the recorded
-        // `br baidu` and is deduplicated away *before* the cap, so the `gm`
-        // row (a different value) slides into the slot it freed.
-        assert_eq!(
-            candidates(&store, &aliases, "br", 2),
-            vec![
-                Candidate::History { idx: 0 },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "gm".to_string()
-                },
-            ]
-        );
-    }
-
-    /// The `<alias> <partial>` case narrows the shortcut rows to that alias's
-    /// own keys, but history still owns the top slots: a run the user actually
-    /// made predicts the next run better than a registry lookup that merely
-    /// shares the same letters.
-    #[test]
-    fn history_outranks_alias_scoped_shortcuts() {
-        let aliases = with_shortcuts();
-
-        // The scoped `baidu` key row resolves to the same target as the
-        // recorded `br baidu`: the value shows once, as history.
-        let mut store = Store::default();
-        store.history.push(history("br", "baidu", 1));
-        assert_eq!(
-            ranked_candidates(&store, &aliases, "br b", 5),
-            vec![Candidate::History { idx: 0 }],
-            "history wins, the duplicate key row drops"
-        );
-
-        // A recorded run with a different target leaves the narrowed keys in
-        // place, after history.
-        let mut store = Store::default();
-        store.history.push(history("br", "bb", 1));
-        assert_eq!(
-            ranked_candidates(&store, &aliases, "br b", 5),
-            vec![
-                Candidate::History { idx: 0 },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "baidu".to_string()
-                },
-            ],
-            "history first, then the alias's narrowed keys"
-        );
-    }
-
-    /// History alone can fill the whole cap: the alias-scoped shortcut rows are
-    /// pushed out entirely, exactly like the fuzzy-scored ones already were.
-    #[test]
-    fn history_can_fill_the_cap_before_alias_scoped_shortcuts() {
-        let mut store = Store::default();
-        store.history.push(history("br", "baidu", 3));
-        store.history.push(history("br", "bai", 2));
-        store.history.push(history("br", "b", 1));
-        let aliases = with_shortcuts();
-
-        let out = ranked_candidates(&store, &aliases, "br b", 2);
-        assert_eq!(
-            out,
-            vec![Candidate::History { idx: 0 }, Candidate::History { idx: 1 }],
-            "newest first, no slot left for the shortcuts"
-        );
-        assert!(
-            out.iter().all(|c| !matches!(c, Candidate::Shortcut { .. })),
-            "no shortcut row survives a full history: {out:?}"
-        );
-    }
-
-    /// `candidates` is the very same rule as `ranked_candidates`, so the
-    /// empty bar and the typed bar cannot drift apart.
-    #[test]
-    fn candidates_is_the_ranked_rule() {
-        let mut store = Store::default();
-        store.history.push(history("br", "baidu", 1));
-        let aliases = with_shortcuts();
-        for input in ["", "   ", "br", "br b", "baidu", "zzz"] {
-            assert_eq!(
-                candidates(&store, &aliases, input, 5),
-                ranked_candidates(&store, &aliases, input, 5),
-                "input {input:?}"
-            );
-        }
-    }
-
-    /// Only concrete registered shortcuts become rows: a single letter can
-    /// hit several rows (the alias name is part of every haystack), `baidu`
-    /// hits only the baidu row, while plain aliases (`cd`) yield nothing.
-    #[test]
-    fn single_letter_query_matches_concrete_shortcuts_only() {
-        let store = Store::default();
-        assert_eq!(
-            candidates(&store, &alias::defaults(), "b", 5),
-            vec![
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "baidu".to_string()
-                },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "gm".to_string()
-                },
-            ],
-            "the alias name makes every br row carry a 'b'"
-        );
-        assert_eq!(
-            candidates(&store, &alias::defaults(), "baidu", 5),
-            vec![Candidate::Shortcut {
-                alias: "br".to_string(),
-                key: "baidu".to_string()
-            }],
-            "only the baidu key/value matches its own name"
-        );
-        assert_eq!(
-            candidates(&store, &alias::defaults(), "br", 5),
-            vec![
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "baidu".to_string()
-                },
-                Candidate::Shortcut {
-                    alias: "br".to_string(),
-                    key: "gm".to_string()
-                },
-            ],
-            "both br urls are hit, key order breaks the score tie"
-        );
-        assert!(
-            candidates(&store, &alias::defaults(), "cd", 5).is_empty(),
-            "bare aliases without concrete shortcuts never become rows"
-        );
-    }
-
-    #[test]
-    fn unknown_history_alias_uses_own_name() {
-        let mut store = Store::default();
-        store.history.push(history("mytool", "arg", 1));
-        let out = candidates(&store, &alias::defaults(), "mytool", 5);
-        assert_eq!(out, vec![Candidate::History { idx: 0 }]);
-    }
-
-    #[test]
-    fn limit_truncates_ranked_results() {
-        let mut store = Store::default();
-        for i in 0..5 {
-            store.history.push(history("br", &format!("x{i}"), i));
-        }
-        let out = candidates(&store, &alias::defaults(), "x", 2);
-        assert_eq!(
-            out,
-            vec![Candidate::History { idx: 0 }, Candidate::History { idx: 1 }]
-        );
-    }
-
-    /// A fuzzy-ranked shortcut row whose expansion equals a shown history
-    /// target is a duplicate: it drops, other fuzzy rows stay.
-    #[test]
-    fn fuzzy_shortcut_duplicate_of_history_drops() {
-        let mut store = Store::default();
-        store.history.push(history("br", "baidu", 1));
-        let aliases = with_shortcuts();
-
-        assert_eq!(
-            ranked_candidates(&store, &aliases, "baidu", 5),
-            vec![Candidate::History { idx: 0 }],
-            "the baidu key row shares the history target and drops"
-        );
-    }
-
-    /// `br baidu` and a recorded raw `br https://www.baidu.com` run the same
-    /// target: the empty bar shows the value once, as the newest entry.
-    #[test]
-    fn equal_value_history_rows_collapse_to_newest() {
-        let mut store = Store::default();
-        store.history.push(history("br", "baidu", 2));
-        store
-            .history
-            .push(history("br", "https://www.baidu.com", 1));
-        let aliases = with_shortcuts();
-
-        assert_eq!(
-            ranked_candidates(&store, &aliases, "", 5),
-            vec![Candidate::History { idx: 0 }],
-            "same target once, newest first"
-        );
-    }
-
-    /// Rows that cannot be evaluated (the alias was deleted) never dedup
-    /// against anything - dropping them would hide replayable history.
-    #[test]
-    fn unevaluable_history_rows_are_kept() {
-        let mut store = Store::default();
-        store.history.push(history("gone", "x", 1));
-        let aliases = with_shortcuts();
-
-        assert_eq!(
-            ranked_candidates(&store, &aliases, "", 5),
-            vec![Candidate::History { idx: 0 }]
-        );
-    }
-}
+#[path = "matcher_tests.rs"]
+mod tests;

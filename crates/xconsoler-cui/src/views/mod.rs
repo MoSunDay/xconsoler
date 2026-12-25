@@ -53,6 +53,47 @@ pub fn default_view_state(logical_max_w: u32, logical_max_h: u32) -> CuiViewStat
     }
 }
 
+/// Persist the active viewport's clamped `scroll_offset` back into `view_state`
+/// after keyboard or pointer navigation so scrolling down and back up tracks
+/// the live window accurately.
+pub fn sync_scroll_offset(app: &App, view_state: &mut CuiViewState, theme: &CuiTheme) {
+    match &app.mode {
+        Mode::Normal => {
+            let (total, selected) = if let Some(sel) = app.palette {
+                let n = commands::palette_items(&app.input).len();
+                (n, sel.min(n.saturating_sub(1)))
+            } else {
+                let n = state::candidates(app).len();
+                (n, if app.cursor < n { app.cursor } else { 0 })
+            };
+            let m = compute_bar_metrics_for_rows(
+                total,
+                view_state.logical_max_w,
+                view_state.logical_max_h,
+                theme,
+            );
+            view_state.scroll_offset =
+                crate::layout::scroll_window(total, m.visible_rows, selected, view_state.scroll_offset);
+        }
+        Mode::Settings(st) => {
+            let total = core_settings::rows(&app.aliases, st.expanded).len();
+            let m = compute_settings_metrics_for_rows(
+                st,
+                total,
+                view_state.logical_max_w,
+                view_state.logical_max_h,
+                theme,
+            );
+            view_state.scroll_offset = crate::layout::scroll_window(
+                total,
+                m.visible_rows,
+                st.cursor,
+                view_state.scroll_offset,
+            );
+        }
+    }
+}
+
 /// Top-level pure scene builder dispatching between the main launcher bar and
 /// the `/settings` view. Ranks candidates at most once per frame.
 pub fn build_scene(

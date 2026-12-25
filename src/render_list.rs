@@ -60,7 +60,8 @@ pub(crate) fn draw_candidates(f: &mut Frame, app: &App, width: u16, y: u16) -> u
     let mut para = Paragraph::new(lines);
     let mut used = rows as u16;
     if framed {
-        para = para.block(main_block(&list_title(app, &cands, rows)));
+        let visible = &cands[start..(start + rows).min(cands.len())];
+        para = para.block(main_block(&list_title(app, visible, rows)));
         used = used.saturating_add(2);
     }
     f.render_widget(para, clip(f.area(), row_rect(width, y, used)));

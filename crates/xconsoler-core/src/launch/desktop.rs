@@ -110,15 +110,14 @@ fn collect(text: &str, locale: Option<&str>) -> Raw {
             } else if raw.language.is_none() && wanted_tag(locale, tag) {
                 raw.language = Some(value.to_string());
             }
-        } else if key == "Keywords" || key.starts_with("Keywords[") {
-            let wanted = key
+        } else if key == "Keywords"
+            || key
                 .strip_prefix("Keywords[")
                 .and_then(|k| k.strip_suffix(']'))
-                .is_none_or(|tag| wanted_tag(locale, tag));
-            if wanted {
-                for word in value.split(';').map(str::trim).filter(|w| !w.is_empty()) {
-                    raw.keywords.push(word.to_string());
-                }
+                .is_some_and(|tag| wanted_tag(locale, tag))
+        {
+            for word in value.split(';').map(str::trim).filter(|w| !w.is_empty()) {
+                raw.keywords.push(word.to_string());
             }
         } else if key == "Exec" {
             raw.exec = Some(value.to_string());
@@ -175,46 +174,73 @@ fn entry_from(raw: Raw, id: &str, path: &Path) -> Entry {
 /// entry: whatever the user calls the app, it is reachable. Keys shorter than
 /// two characters are noise - the full name is already a key.
 pub fn keys(entry: &Entry) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::with_capacity(8 + entry.keywords.len());
+    let mut bloom: u64 = 0;
     let id = entry.id.to_lowercase();
-    push_key(&mut keys, id.clone());
+    push_key_bloom(&mut keys, &mut bloom, id.clone());
     for segment in id.split('.').map(str::trim).filter(|s| !s.is_empty()) {
-        push_key(&mut keys, segment.to_string());
+        push_key_bloom(&mut keys, &mut bloom, segment.to_string());
     }
     for name in &entry.names {
         let lower = name.to_lowercase();
-        push_key(&mut keys, lower.clone());
-        push_key(
+        push_key_bloom(&mut keys, &mut bloom, lower.clone());
+        push_key_bloom(
             &mut keys,
+            &mut bloom,
             lower.chars().filter(|c| c.is_alphanumeric()).collect(),
         );
+        let mut word_count = 0usize;
         for word in words(&lower) {
-            push_key(&mut keys, word.to_string());
-            for acronym in pinyin::acronyms(word) {
-                push_key(&mut keys, acronym);
+            word_count += 1;
+            push_key_bloom(&mut keys, &mut bloom, word.to_string());
+            if !word.is_ascii() {
+                pinyin::for_each_acronym(word, |ac| {
+                    push_key_bloom(&mut keys, &mut bloom, ac.to_string());
+                });
             }
         }
-        for acronym in pinyin::acronyms(&lower) {
-            push_key(&mut keys, acronym);
+        if word_count > 1 && !lower.is_ascii() {
+            pinyin::for_each_acronym(&lower, |ac| {
+                push_key_bloom(&mut keys, &mut bloom, ac.to_string());
+            });
         }
     }
-    if let Some(word) = entry
+    if let Some(base) = entry
         .exec
         .as_deref()
-        .and_then(|e| e.split_whitespace().next())
+        .and_then(crate::hooks::exec_basename_cow)
     {
-        if let Some(base) = Path::new(word).file_name() {
-            push_key(&mut keys, base.to_string_lossy().to_lowercase());
-        }
+        push_key_bloom(&mut keys, &mut bloom, base.to_lowercase());
     }
     for keyword in &entry.keywords {
         let lower = keyword.to_lowercase();
-        push_key(&mut keys, lower.clone());
+        push_key_bloom(&mut keys, &mut bloom, lower.clone());
         for word in words(&lower) {
-            push_key(&mut keys, word.to_string());
+            push_key_bloom(&mut keys, &mut bloom, word.to_string());
         }
     }
     keys
+}
+
+#[inline]
+fn push_key_bloom(keys: &mut Vec<String>, bloom: &mut u64, key: String) {
+    let b = key.as_bytes();
+    if b.len() < 2 || (b.len() < 6 && !key.is_ascii() && key.chars().count() < 2) {
+        return;
+    }
+    let h = (b[0] as u32).wrapping_mul(31)
+        ^ (b[b.len() - 1] as u32).wrapping_mul(17)
+        ^ (b[b.len() >> 1] as u32).wrapping_mul(13)
+        ^ (b.len() as u32).wrapping_mul(7);
+    let bit = 1u64 << (h & 63);
+    if (*bloom & bit) == 0 {
+        *bloom |= bit;
+        keys.push(key);
+        return;
+    }
+    if !keys.iter().any(|existing| existing == &key) {
+        keys.push(key);
+    }
 }
 
 /// Match quality of `token` against `entry`: 5 whole name, 4 exact key,
@@ -352,12 +378,6 @@ fn key_score(key: &str, token: &str) -> u8 {
 fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-}
-
-fn push_key(keys: &mut Vec<String>, key: String) {
-    if key.chars().count() >= 2 && !keys.contains(&key) {
-        keys.push(key);
-    }
 }
 
 fn push_unique(values: &mut Vec<String>, value: &str) {

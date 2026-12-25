@@ -120,6 +120,7 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
         }
         OcEvent::TtsSpeaking { active, text } => {
             let prev_playing = view.tts_playing;
+            let prev_phase = view.phase;
             view.tts_playing = active;
             if active {
                 view.tts_text = text;
@@ -128,11 +129,12 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
                 }
                 true
             } else {
+                let had_text = !view.tts_text.is_empty();
                 view.tts_text.clear();
                 if view.phase == STATE_SPEAKING {
                     view.phase = STATE_LISTENING;
                 }
-                prev_playing || view.phase == STATE_LISTENING
+                prev_playing || prev_phase == STATE_SPEAKING || had_text
             }
         }
         OcEvent::BargeIn { count } => {
@@ -179,7 +181,9 @@ pub fn apply_event(view: &mut OcView, ev: OcEvent) -> bool {
             command,
             error,
         } => {
-            view.turn_count = turn;
+            if turn > 0 {
+                view.turn_count = turn;
+            }
             if !command.is_empty() {
                 view.command = command;
             }
@@ -261,4 +265,32 @@ pub fn format_status_json(view: &OcView, duplex: bool) -> String {
         crate::net::json::escape_string(&view.session_id),
         crate::net::json::escape_string(&view.last_error),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_error_zero_preserves_turn_count_and_noop_tts_off_returns_false() {
+        let mut view = new_view();
+        view.phase = STATE_LISTENING;
+        view.turn_count = 4;
+        assert!(!apply_event(
+            &mut view,
+            OcEvent::TtsSpeaking {
+                active: false,
+                text: String::new(),
+            }
+        ));
+        assert!(apply_event(
+            &mut view,
+            OcEvent::TurnError {
+                turn: 0,
+                command: String::new(),
+                error: "err".to_string(),
+            }
+        ));
+        assert_eq!(view.turn_count, 4);
+    }
 }

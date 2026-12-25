@@ -112,7 +112,7 @@ fn macos_and_linux_produce_identical_cui_geometry_and_interactions() {
             plat,
             &store_path,
         );
-        assert!(click.trigger_execute);
+        assert!(click.trigger_execute && click.execute_selected);
 
         // 5. IPC Intent::Settings opens `/settings` identically; Toggle dismisses.
         let open_set = apply_ipc_intent(&mut app, &mut view, Intent::Settings, plat, false);
@@ -129,4 +129,104 @@ fn macos_and_linux_produce_identical_cui_geometry_and_interactions() {
     let linux = run_script(Platform::Linux);
     let macos = run_script(Platform::Macos);
     assert_eq!(linux, macos, "macOS and Linux CUI geometry & interaction must match 100%");
+}
+
+#[test]
+fn diff_scene_damage_detects_divergent_clip_stack_around_identical_op() {
+    use crate::raster_damage::diff_scene_damage;
+    use crate::scene::{empty_scene, DrawOp, Rect};
+    use crate::theme::rgb;
+
+    let mut a = empty_scene(400, 200);
+    a.ops.push(DrawOp::ClipPush {
+        rect: Rect { x: 10, y: 10, w: 40, h: 40 },
+    });
+    a.ops.push(DrawOp::FillRect {
+        rect: Rect { x: 0, y: 0, w: 200, h: 100 },
+        color: rgb(255, 0, 0),
+    });
+    a.ops.push(DrawOp::ClipPop);
+
+    let mut b = empty_scene(400, 200);
+    b.ops.push(DrawOp::ClipPush {
+        rect: Rect { x: 100, y: 10, w: 40, h: 40 },
+    });
+    b.ops.push(DrawOp::FillRect {
+        rect: Rect { x: 0, y: 0, w: 200, h: 100 },
+        color: rgb(255, 0, 0),
+    });
+    b.ops.push(DrawOp::ClipPop);
+
+    let dirty = diff_scene_damage(&a, &b).expect("small clips yield incremental dirty rects");
+    assert!(!dirty.is_empty());
+    // Both the old clip region (x=10..50) and new clip region (x=100..140) must be dirtied.
+    assert!(dirty.iter().any(|r| r.x <= 10 && r.x + r.w as i32 >= 50), "{dirty:?}");
+    assert!(dirty.iter().any(|r| r.x <= 100 && r.x + r.w as i32 >= 140), "{dirty:?}");
+}
+
+#[test]
+fn settings_form_submit_commits_ime_and_cancel_clears_ime() {
+    let store_path = std::env::temp_dir().join(format!(
+        "xc-cui-form-ime-{}.json",
+        std::process::id()
+    ));
+    let fonts = crate::load_system_fonts();
+    let theme = crate::glass_dark(88, false);
+    let mut app = state::new(Store::default(), false);
+    let mut st = xconsoler_core::settings::new_for(Platform::Linux);
+    st = xconsoler_core::settings::open_new_alias(&st);
+    app.mode = Mode::Settings(Box::new(st));
+    let mut view = default_view_state(760, 480);
+    view.ime.preedit = "myalias".to_string();
+
+    let scene = build_scene(&app, &view, &fonts, &theme);
+    let submit = scene
+        .hits
+        .iter()
+        .find(|h| h.target == HitTarget::SettingsFormSubmit)
+        .expect("submit hit zone");
+    let _ = apply_pointer(
+        &mut app,
+        &mut view,
+        &scene,
+        &fonts,
+        &theme,
+        PointerEvent::Down {
+            button: PointerButton::Left,
+            x: submit.rect.x as f32 + 4.0,
+            y: submit.rect.y as f32 + 4.0,
+        },
+        Platform::Linux,
+        &store_path,
+    );
+    assert!(view.ime.preedit.is_empty(), "submit must clear/commit IME preedit");
+    if let Mode::Settings(ref s) = app.mode {
+        assert_eq!(s.form.as_ref().unwrap().step, 1, "committed IME text advances wizard step");
+    } else {
+        panic!("expected Settings mode");
+    }
+
+    // Now set preedit and click cancel.
+    view.ime.preedit = "pending".to_string();
+    let scene2 = build_scene(&app, &view, &fonts, &theme);
+    let cancel = scene2
+        .hits
+        .iter()
+        .find(|h| h.target == HitTarget::SettingsFormCancel)
+        .expect("cancel hit zone");
+    let _ = apply_pointer(
+        &mut app,
+        &mut view,
+        &scene2,
+        &fonts,
+        &theme,
+        PointerEvent::Down {
+            button: PointerButton::Left,
+            x: cancel.rect.x as f32 + 4.0,
+            y: cancel.rect.y as f32 + 4.0,
+        },
+        Platform::Linux,
+        &store_path,
+    );
+    assert!(view.ime.preedit.is_empty(), "cancel must clear IME preedit");
 }

@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use calloop::timer::{TimeoutAction, Timer};
-use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers};
+use smithay_client_toolkit::seat::keyboard::{
+    KeyEvent, KeyboardHandler, Keysym, Modifiers, RepeatInfo,
+};
 use smithay_client_toolkit::seat::pointer::{
     PointerEvent as SctkPointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_MIDDLE,
     BTN_RIGHT,
@@ -13,27 +15,21 @@ use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, QueueHandle};
 
+use xconsoler_core::ime as core_ime;
 use xconsoler_core::input::{KeyKind, PointerButton, PointerEvent};
 
 use crate::backdrop::{self, PointerRouting};
 use crate::ime as wl_ime;
 use crate::keyboard;
-use crate::pointer;
 use crate::runner_state::{
-    dispatch_execute, handle_backdrop_click, handle_focus_change, handle_keyboard_action,
-    request_quit, WaylandState,
+    handle_backdrop_click, handle_focus_change, handle_keyboard_action, request_quit, WaylandState,
 };
 
 impl SeatHandler for WaylandState {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seat_state
     }
-    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
-        if self.seat.is_none() {
-            self.seat = Some(seat.clone());
-        }
-        wl_ime::attach_seat(&mut self.ime_driver, &seat, qh);
-    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
     fn new_capability(
         &mut self,
         _: &Connection,
@@ -41,8 +37,24 @@ impl SeatHandler for WaylandState {
         seat: wl_seat::WlSeat,
         cap: Capability,
     ) {
-        if self.seat.is_none() {
+        let should_adopt = match self.seat.as_ref() {
+            None => matches!(
+                cap,
+                Capability::Keyboard | Capability::Pointer | Capability::Touch
+            ),
+            Some(cur) if *cur != seat => {
+                cap == Capability::Keyboard && self.keyboard.is_none()
+            }
+            _ => false,
+        };
+        if should_adopt {
+            if self.seat.is_some() {
+                release_active_seat(self);
+            }
             self.seat = Some(seat.clone());
+        }
+        if self.seat.as_ref() != Some(&seat) {
+            return;
         }
         wl_ime::attach_seat(&mut self.ime_driver, &seat, qh);
         match cap {
@@ -62,30 +74,56 @@ impl SeatHandler for WaylandState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         cap: Capability,
     ) {
+        if self.seat.as_ref() != Some(&seat) {
+            return;
+        }
         match cap {
             Capability::Keyboard => {
                 cancel_repeat(self);
                 if let Some(kb) = self.keyboard.take() {
                     kb.release();
                 }
+                self.modifiers = Modifiers::default();
+                if self.keyboard_focus {
+                    handle_focus_change(self, false);
+                }
             }
             Capability::Pointer => {
                 if let Some(p) = self.pointer.take() {
                     p.release();
+                }
+                self.pointer_on_backdrop = false;
+                if self.pointer_on_popup {
+                    self.pointer_on_popup = false;
+                    apply_popup_pointer(self, PointerEvent::Leave);
                 }
             }
             Capability::Touch => {
                 if let Some(t) = self.touch.take() {
                     t.release();
                 }
+                if self.active_touch.take().is_some() {
+                    apply_popup_pointer(self, PointerEvent::Leave);
+                }
             }
             _ => {}
         }
     }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.seat.as_ref() == Some(&seat) {
+            release_active_seat(self);
+            if let Some(next_seat) = self.seat_state.seats().find(|s| *s != seat) {
+                self.seat = Some(next_seat.clone());
+                wl_ime::attach_seat(&mut self.ime_driver, &next_seat, qh);
+                self.keyboard = self.seat_state.get_keyboard(qh, &next_seat, None).ok();
+                self.pointer = self.seat_state.get_pointer(qh, &next_seat).ok();
+                self.touch = self.seat_state.get_touch(qh, &next_seat).ok();
+            }
+        }
+    }
 }
 
 impl KeyboardHandler for WaylandState {
@@ -95,12 +133,11 @@ impl KeyboardHandler for WaylandState {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         surface: &wl_surface::WlSurface,
-        serial: u32,
+        _serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
         if *surface == self.popup.surface {
-            self.last_input_serial = Some(serial);
             handle_focus_change(self, true);
         }
     }
@@ -162,7 +199,21 @@ impl KeyboardHandler for WaylandState {
         modifiers: Modifiers,
         _: u32,
     ) {
+        cancel_repeat(self);
         self.modifiers = modifiers;
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        self.repeat_info = info;
+        if matches!(info, RepeatInfo::Disable) {
+            cancel_repeat(self);
+        }
     }
 }
 
@@ -230,16 +281,18 @@ impl PointerHandler for WaylandState {
                     } else {
                         horizontal.absolute as f32
                     };
-                    apply_popup_pointer(
-                        self,
-                        PointerEvent::Scroll {
-                            delta_x: dx,
-                            delta_y: dy,
-                            discrete,
-                            x,
-                            y,
-                        },
-                    );
+                    if dx != 0.0 || dy != 0.0 {
+                        apply_popup_pointer(
+                            self,
+                            PointerEvent::Scroll {
+                                delta_x: dx,
+                                delta_y: dy,
+                                discrete,
+                                x,
+                                y,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -263,6 +316,9 @@ impl TouchHandler for WaylandState {
         match backdrop::route_pointer_event(is_popup, is_backdrop, true) {
             PointerRouting::DismissOutside => handle_backdrop_click(self),
             PointerRouting::Popup => {
+                if self.active_touch.is_some() {
+                    return;
+                }
                 self.last_input_serial = Some(serial);
                 let (x, y) = (pos.0 as f32, pos.1 as f32);
                 self.active_touch = Some((id, true, x, y));
@@ -288,8 +344,8 @@ impl TouchHandler for WaylandState {
         _: u32,
         id: i32,
     ) {
-        if let Some((tid, true, x, y)) = self.active_touch.take() {
-            if tid == id {
+        if self.active_touch.is_some_and(|(tid, ..)| tid == id) {
+            if let Some((_, true, x, y)) = self.active_touch.take() {
                 apply_popup_pointer(
                     self,
                     PointerEvent::Up {
@@ -324,8 +380,36 @@ impl TouchHandler for WaylandState {
     fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        self.active_touch = None;
+        if self.active_touch.take().is_some() {
+            apply_popup_pointer(self, PointerEvent::Leave);
+        }
     }
+}
+
+fn release_active_seat(st: &mut WaylandState) {
+    cancel_repeat(st);
+    if let Some(kb) = st.keyboard.take() {
+        kb.release();
+    }
+    if let Some(p) = st.pointer.take() {
+        p.release();
+    }
+    if let Some(t) = st.touch.take() {
+        t.release();
+    }
+    wl_ime::detach_seat(&mut st.ime_driver);
+    st.last_input_serial = None;
+    st.modifiers = Modifiers::default();
+    st.pointer_on_backdrop = false;
+    let had_pointer = st.pointer_on_popup || st.active_touch.take().is_some();
+    st.pointer_on_popup = false;
+    if had_pointer {
+        apply_popup_pointer(st, PointerEvent::Leave);
+    }
+    if st.keyboard_focus {
+        handle_focus_change(st, false);
+    }
+    st.seat = None;
 }
 
 fn cancel_repeat(st: &mut WaylandState) {
@@ -335,10 +419,15 @@ fn cancel_repeat(st: &mut WaylandState) {
 }
 
 fn start_repeat(st: &mut WaylandState, raw_code: u32, act: keyboard::KeyboardAction) {
-    let timer = Timer::from_duration(Duration::from_millis(350));
+    let RepeatInfo::Repeat { rate, delay } = st.repeat_info else {
+        return;
+    };
+    let delay_ms = (delay as u64).max(1);
+    let interval_ms = (1000 / u64::from(rate.get())).max(1);
+    let timer = Timer::from_duration(Duration::from_millis(delay_ms));
     if let Ok(tok) = st.loop_handle.insert_source(timer, move |_, _, state| {
         handle_keyboard_action(state, act);
-        TimeoutAction::ToDuration(Duration::from_millis(40))
+        TimeoutAction::ToDuration(Duration::from_millis(interval_ms))
     }) {
         st.repeat_timer = Some((raw_code, tok));
     }
@@ -354,21 +443,39 @@ fn map_button(btn: u32) -> Option<PointerButton> {
 }
 
 fn apply_popup_pointer(st: &mut WaylandState, ev: PointerEvent) {
-    let out = pointer::apply_pointer(
+    let was_composing = core_ime::is_composing(&st.view.ime);
+    let was_settings = matches!(st.app.mode, xconsoler_core::state::Mode::Settings(_));
+    let had_input = !st.app.input.is_empty();
+    let active_scene = st
+        .popup
+        .slot_scenes
+        .get(st.popup.attached)
+        .and_then(Option::as_ref)
+        .unwrap_or(&st.scene);
+    let out = xconsoler_cui::apply_pointer_with_hooks(
         &mut st.app,
         &mut st.view,
-        &st.scene,
+        active_scene,
         &st.fonts,
         &st.theme,
         ev,
         st.platform,
         &st.store_path,
+        &st.hooks,
     );
+    if was_composing && !core_ime::is_composing(&st.view.ime) {
+        wl_ime::reset_preedit(&mut st.ime_driver);
+    }
+    if (!was_settings && matches!(st.app.mode, xconsoler_core::state::Mode::Settings(_)))
+        || (had_input && st.app.input.is_empty())
+    {
+        crate::runner_exec::cancel_pending_activation(st);
+    }
     if out.dirty {
         st.dirty = true;
     }
     if out.trigger_execute {
-        dispatch_execute(st);
+        crate::runner_exec::dispatch_execute_mode(st, out.execute_selected);
     }
     if out.quit {
         request_quit(st, 0);

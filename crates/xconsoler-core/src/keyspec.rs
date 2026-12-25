@@ -81,6 +81,7 @@ pub fn matches(k: &KeySpec, key: &KeyPress) -> bool {
         && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&k.ch))
         && key.mods.alt == k.alt
         && key.mods.ctrl == k.ctrl
+        && !key.mods.super_key
 }
 
 /// Readline escape text as written inside `bind`/`bindkey`: `"\\ed"` for

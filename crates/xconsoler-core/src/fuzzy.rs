@@ -11,18 +11,118 @@
 //!
 //! A non-matching needle yields `None`; an empty needle yields `Some(0)`.
 
+#[inline(always)]
+fn ascii_pair(b: u8) -> (u8, u8) {
+    let lo = b.to_ascii_lowercase();
+    if lo.is_ascii_lowercase() {
+        (lo, lo - 32)
+    } else {
+        (lo, lo)
+    }
+}
+
+/// Fast case-insensitive subsequence check with zero heap allocations.
+#[inline]
+pub fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() && haystack.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let mut hi = 0usize;
+        let hlen = hb.len();
+        let nlen = nb.len();
+        for (ni, &nc) in nb.iter().enumerate() {
+            if hlen - hi < nlen - ni {
+                return false;
+            }
+            let (lo, up) = ascii_pair(nc);
+            let mut found = false;
+            while hi < hlen {
+                let b = hb[hi];
+                hi += 1;
+                if b == lo || b == up {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+        return true;
+    }
+    let mut h_chars = haystack.chars();
+    for nc in needle.chars() {
+        if !h_chars.any(|hc| hc.to_lowercase().eq(nc.to_lowercase())) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Score `needle` against `haystack` (both compared case-insensitively) with
-/// zero heap allocations.
+/// zero heap allocations and a single-pass ASCII byte fast path.
 pub fn score(needle: &str, haystack: &str) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
+    }
+
+    if needle.is_ascii() && haystack.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        let nlen = nb.len();
+        let hlen = hb.len();
+        if nlen > hlen {
+            return None;
+        }
+        let mut total = if hb[..nlen].eq_ignore_ascii_case(nb) {
+            8i32
+        } else {
+            0i32
+        };
+        let mut hi = 0usize;
+        let mut prev_hit = usize::MAX;
+        for (ni, &nc) in nb.iter().enumerate() {
+            if hlen - hi < nlen - ni {
+                return None;
+            }
+            let (lo, up) = ascii_pair(nc);
+            let mut found = usize::MAX;
+            while hi < hlen {
+                let b = hb[hi];
+                if b == lo || b == up {
+                    found = hi;
+                    hi += 1;
+                    break;
+                }
+                hi += 1;
+            }
+            if found == usize::MAX {
+                return None;
+            }
+            let mut s = 3i32;
+            if found > 0 && prev_hit.wrapping_add(1) == found {
+                s += 1;
+            }
+            if found == 0 || matches!(hb[found - 1], b' ' | b'-' | b'_' | b'/' | b'.') {
+                s += 5;
+            }
+            total += s;
+            prev_hit = found;
+        }
+        return Some(total);
     }
 
     let mut is_prefix = true;
     let mut h_pref = haystack.chars();
     for nc in needle.chars() {
         match h_pref.next() {
-            Some(hc) if hc.eq_ignore_ascii_case(&nc) => {}
+            Some(hc) if hc.to_lowercase().eq(nc.to_lowercase()) => {}
             _ => {
                 is_prefix = false;
                 break;
@@ -35,12 +135,11 @@ pub fn score(needle: &str, haystack: &str) -> Option<i32> {
     let mut prev_hit: Option<usize> = None;
     let mut prev_char: Option<char> = None;
     for nc in needle.chars() {
-        let n_low = nc.to_ascii_lowercase();
         let mut matched = None;
         for (pos, hc) in h_chars.by_ref() {
             let before = prev_char;
             prev_char = Some(hc);
-            if hc.to_ascii_lowercase() == n_low {
+            if hc.to_lowercase().eq(nc.to_lowercase()) {
                 matched = Some((pos, before));
                 break;
             }

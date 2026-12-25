@@ -120,7 +120,7 @@ pub fn transcribe_best_with_options_and_cancel<F: Fn() -> bool>(
                     options.hotwords,
                     sherpa_hotwords::DEFAULT_HOTWORDS_SCORE,
                 );
-                sensevoice::transcribe_with_hotwords(settings, wav, &hw)
+                sensevoice::transcribe_with_hotwords_and_cancel(settings, wav, &hw, cancelled)
             }
             EngineConfig::Remote(settings) => {
                 asr::transcribe_with_options_and_cancel(settings, wav, options, cancelled)

@@ -1,8 +1,8 @@
 //! Lock-free real-time audio energy and 4-band spectral envelope analyzer.
 //!
-//! Pure functional DSP (zero external crates, zero heap allocations) turning
-//! raw s16le mono PCM chunks into smoothed perceptual levels (`0.0..=1.0`)
-//! driving the 60fps Siri fluid orb and silk wave overlay.
+//! Pure functional DSP (zero external crates, zero heap allocations) using a
+//! Structure-of-Arrays (SoA) 4-wide TPT SVF bandpass bank so LLVM auto-vectorizes
+//! all 4 bands into a single SIMD register per sample.
 
 /// Normalized audio telemetry for one animation frame (`0.0..=1.0`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -15,50 +15,46 @@ pub struct AudioLevelFrame {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BandFilter {
-    k: f32,
-    a1: f32,
-    a2: f32,
-    a3: f32,
-    ic1: f32,
-    ic2: f32,
+struct BandBank4 {
+    k: [f32; 4],
+    a1: [f32; 4],
+    a2: [f32; 4],
+    a3: [f32; 4],
+    ic1: [f32; 4],
+    ic2: [f32; 4],
 }
 
-fn new_band_filter(center_hz: f32, q: f32, sample_rate: f32) -> BandFilter {
-    let f = center_hz.min(sample_rate * 0.44);
-    let g = (std::f32::consts::PI * f / sample_rate).tan();
-    let k = 1.0 / q;
-    let a1 = 1.0 / (1.0 + g * (g + k));
-    let a2 = g * a1;
-    let a3 = g * a2;
-    BandFilter {
-        k,
-        a1,
-        a2,
-        a3,
-        ic1: 0.0,
-        ic2: 0.0,
+fn new_band_bank4(centers_hz: [f32; 4], q: f32, sample_rate: f32) -> BandBank4 {
+    let mut bank = BandBank4 {
+        k: [1.0 / q; 4],
+        a1: [0.0; 4],
+        a2: [0.0; 4],
+        a3: [0.0; 4],
+        ic1: [0.0; 4],
+        ic2: [0.0; 4],
+    };
+    for i in 0..4 {
+        let f = centers_hz[i].min(sample_rate * 0.44);
+        let g = (std::f32::consts::PI * f / sample_rate).tan();
+        let k = bank.k[i];
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        bank.a1[i] = a1;
+        bank.a2[i] = a2;
+        bank.a3[i] = a3;
     }
+    bank
 }
 
-#[inline]
-fn step_bandpass(f: &mut BandFilter, v0: f32) -> f32 {
-    let v3 = v0 - f.ic2;
-    let v1 = f.a1 * f.ic1 + f.a2 * v3;
-    let v2 = f.ic2 + f.a2 * f.ic1 + f.a3 * v3;
-    f.ic1 = 2.0 * v1 - f.ic1;
-    f.ic2 = 2.0 * v2 - f.ic2;
-    f.k * v1
-}
-
-/// Stateful 4-band TPT SVF bandpass bank + asymmetric envelope follower.
+/// Stateful 4-band SoA TPT SVF bandpass bank + asymmetric envelope follower.
 #[derive(Debug, Clone)]
 pub struct AudioMeterState {
     sample_rate: f32,
     is_tts: bool,
     header_done: bool,
-    header_seen: usize,
-    filters: [BandFilter; 4],
+    header_buf: Vec<u8>,
+    bank: BandBank4,
     smooth_rms: f32,
     smooth_peak: f32,
     smooth_bands: [f32; 4],
@@ -72,13 +68,8 @@ pub fn new_meter(sample_rate: u32, is_tts: bool) -> AudioMeterState {
         sample_rate: sr,
         is_tts,
         header_done: false,
-        header_seen: 0,
-        filters: [
-            new_band_filter(180.0, 1.25, sr),
-            new_band_filter(650.0, 1.25, sr),
-            new_band_filter(1_850.0, 1.25, sr),
-            new_band_filter(4_600.0, 1.25, sr),
-        ],
+        header_buf: Vec::new(),
+        bank: new_band_bank4([180.0, 650.0, 1_850.0, 4_600.0], 1.25, sr),
         smooth_rms: 0.0,
         smooth_peak: 0.0,
         smooth_bands: [0.0; 4],
@@ -88,11 +79,9 @@ pub fn new_meter(sample_rate: u32, is_tts: bool) -> AudioMeterState {
 
 pub fn reset_meter(state: &mut AudioMeterState) {
     state.header_done = false;
-    state.header_seen = 0;
-    for f in &mut state.filters {
-        f.ic1 = 0.0;
-        f.ic2 = 0.0;
-    }
+    state.header_buf.clear();
+    state.bank.ic1 = [0.0; 4];
+    state.bank.ic2 = [0.0; 4];
     state.smooth_rms = 0.0;
     state.smooth_peak = 0.0;
     state.smooth_bands = [0.0; 4];
@@ -101,20 +90,54 @@ pub fn reset_meter(state: &mut AudioMeterState) {
 
 /// Feeds raw s16le mono PCM (or RIFF/WAVE-prefixed stream) and updates telemetry.
 pub fn ingest_pcm_bytes(state: &mut AudioMeterState, raw: &[u8]) -> AudioLevelFrame {
-    let pcm = skip_initial_wav_header(state, raw);
+    let owned: Vec<u8>;
+    let pcm: &[u8] = if state.header_done {
+        raw
+    } else if raw.is_empty() {
+        return current_frame(state);
+    } else if state.header_buf.is_empty() && raw.len() >= 4 && &raw[0..4] != b"RIFF" {
+        state.header_done = true;
+        raw
+    } else {
+        state.header_buf.extend_from_slice(raw);
+        match super::capture_wav::find_wav_data_offset(&state.header_buf) {
+            super::capture_wav::WavHeaderProbe::Ready(off) => {
+                state.header_done = true;
+                owned = state.header_buf.split_off(off);
+                state.header_buf.clear();
+                &owned
+            }
+            super::capture_wav::WavHeaderProbe::NeedMore if state.header_buf.len() < 4096 => {
+                return current_frame(state)
+            }
+            _ => {
+                state.header_done = true;
+                owned = std::mem::take(&mut state.header_buf);
+                &owned
+            }
+        }
+    };
     if pcm.is_empty() {
         return current_frame(state);
     }
 
-    let mut sum_sq = 0.0_f64;
+    const INV_I16: f32 = 1.0 / 32_768.0;
+    let mut sum_sq = 0.0_f32;
     let mut peak = 0.0_f32;
-    let mut band_sq = [0.0_f64; 4];
+    let mut band_sq = [0.0_f32; 4];
     let mut count = 0usize;
+
+    let k = state.bank.k;
+    let a1 = state.bank.a1;
+    let a2 = state.bank.a2;
+    let a3 = state.bank.a3;
+    let mut ic1 = state.bank.ic1;
+    let mut ic2 = state.bank.ic2;
 
     let mut idx = 0usize;
     if let Some(prev) = state.carry_byte.take() {
-        let sample = i16::from_le_bytes([prev, pcm[0]]) as f32 / 32_768.0;
-        accumulate_sample(state, sample, &mut sum_sq, &mut peak, &mut band_sq);
+        let x = f32::from(i16::from_le_bytes([prev, pcm[0]])) * INV_I16;
+        step_soa4(x, &k, &a1, &a2, &a3, &mut ic1, &mut ic2, &mut sum_sq, &mut peak, &mut band_sq);
         count += 1;
         idx = 1;
     }
@@ -125,22 +148,25 @@ pub fn ingest_pcm_bytes(state: &mut AudioMeterState, raw: &[u8]) -> AudioLevelFr
         state.carry_byte = Some(odd);
     }
     for pair in pairs {
-        let sample = i16::from_le_bytes(*pair) as f32 / 32_768.0;
-        accumulate_sample(state, sample, &mut sum_sq, &mut peak, &mut band_sq);
+        let x = f32::from(i16::from_le_bytes(*pair)) * INV_I16;
+        step_soa4(x, &k, &a1, &a2, &a3, &mut ic1, &mut ic2, &mut sum_sq, &mut peak, &mut band_sq);
         count += 1;
     }
+
+    state.bank.ic1 = ic1;
+    state.bank.ic2 = ic2;
 
     if count == 0 {
         return current_frame(state);
     }
 
-    let inv_n = 1.0 / (count as f64);
-    let raw_rms = compress_level((sum_sq * inv_n).sqrt() as f32);
+    let inv_n = 1.0 / (count as f32);
+    let raw_rms = compress_level((sum_sq * inv_n).sqrt());
     let raw_peak = compress_level(peak);
     let mut raw_bands = [0.0_f32; 4];
     const BAND_GAIN: [f32; 4] = [1.10, 1.15, 1.25, 1.35];
     for i in 0..4 {
-        let b_rms = (band_sq[i] * inv_n).sqrt() as f32 * BAND_GAIN[i];
+        let b_rms = (band_sq[i] * inv_n).sqrt() * BAND_GAIN[i];
         raw_bands[i] = compress_level(b_rms);
     }
 
@@ -156,6 +182,36 @@ pub fn ingest_pcm_bytes(state: &mut AudioMeterState, raw: &[u8]) -> AudioLevelFr
     }
 
     current_frame(state)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn step_soa4(
+    x: f32,
+    k: &[f32; 4],
+    a1: &[f32; 4],
+    a2: &[f32; 4],
+    a3: &[f32; 4],
+    ic1: &mut [f32; 4],
+    ic2: &mut [f32; 4],
+    sum_sq: &mut f32,
+    peak: &mut f32,
+    band_sq: &mut [f32; 4],
+) {
+    let abs_x = x.abs();
+    if abs_x > *peak {
+        *peak = abs_x;
+    }
+    *sum_sq += x * x;
+    for i in 0..4 {
+        let v3 = x - ic2[i];
+        let v1 = a1[i] * ic1[i] + a2[i] * v3;
+        let v2 = ic2[i] + a2[i] * ic1[i] + a3[i] * v3;
+        ic1[i] = 2.0 * v1 - ic1[i];
+        ic2[i] = 2.0 * v2 - ic2[i];
+        let b = k[i] * v1;
+        band_sq[i] += b * b;
+    }
 }
 
 pub fn current_frame(state: &AudioMeterState) -> AudioLevelFrame {
@@ -229,50 +285,4 @@ fn compress_level(linear: f32) -> f32 {
     let db = 20.0 * linear.log10();
     let norm = ((db + 54.0) / 48.0).clamp(0.0, 1.0);
     norm.powf(1.15)
-}
-
-#[inline]
-fn accumulate_sample(
-    state: &mut AudioMeterState,
-    x: f32,
-    sum_sq: &mut f64,
-    peak: &mut f32,
-    band_sq: &mut [f64; 4],
-) {
-    let abs_x = x.abs();
-    if abs_x > *peak {
-        *peak = abs_x;
-    }
-    let xf = f64::from(x);
-    *sum_sq += xf * xf;
-
-    for (i, filt) in state.filters.iter_mut().enumerate() {
-        let b = f64::from(step_bandpass(filt, x));
-        band_sq[i] += b * b;
-    }
-}
-
-fn skip_initial_wav_header<'a>(state: &mut AudioMeterState, raw: &'a [u8]) -> &'a [u8] {
-    if state.header_done || raw.is_empty() {
-        return raw;
-    }
-    const MAGIC: &[u8; 4] = b"RIFF";
-    if state.header_seen < 4 {
-        let check_len = raw.len().min(4 - state.header_seen);
-        if raw[..check_len] != MAGIC[state.header_seen..state.header_seen + check_len] {
-            state.header_done = true;
-            return raw;
-        }
-    }
-    let need = 44usize.saturating_sub(state.header_seen);
-    if raw.len() <= need {
-        state.header_seen += raw.len();
-        if state.header_seen >= 44 {
-            state.header_done = true;
-        }
-        return &[];
-    }
-    state.header_seen = 44;
-    state.header_done = true;
-    &raw[need..]
 }

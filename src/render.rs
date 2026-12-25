@@ -66,11 +66,12 @@ pub fn draw(f: &mut Frame, app: &App) {
     // Blank the frame first: switching visibility must not leave stale cells
     // behind (ratatui only diffs what is re-rendered).
     f.render_widget(Clear, f.area());
+    if matches!(app.visibility, Visibility::Hidden) {
+        draw_hidden(f, app);
+        return;
+    }
     match app.mode {
-        Mode::Normal => match app.visibility {
-            Visibility::Hidden => draw_hidden(f, app),
-            Visibility::Shown => draw_shown(f, app),
-        },
+        Mode::Normal => draw_shown(f, app),
         Mode::Settings(ref st) => settings_view::draw(f, st, &app.aliases),
     }
 }
@@ -204,17 +205,20 @@ pub(crate) fn segments_line(
     selected: bool,
     sel_style: Style,
 ) -> Line<'static> {
-    let mut spans: Vec<Span> = Vec::new();
+    let mut spans: Vec<Span> = Vec::with_capacity(segs.len() + 1);
     let mut used = 0usize;
-    for (text, style) in segs {
+    for (mut text, style) in segs {
         if used >= width {
             break;
         }
-        let taken = crate::textedit::truncate_by_width(&text, width - used);
-        used += crate::textedit::display_width(&taken);
-        if !taken.is_empty() {
+        let (byte_end, seg_w) = crate::textedit::truncate_prefix_end(&text, width - used);
+        used += seg_w;
+        if byte_end > 0 {
+            if byte_end < text.len() {
+                text.truncate(byte_end);
+            }
             let eff_style = if selected { sel_style } else { style };
-            spans.push(Span::styled(taken, eff_style));
+            spans.push(Span::styled(text, eff_style));
         }
     }
     if selected && used < width {
@@ -643,6 +647,12 @@ mod tests {
         assert!(text.contains("hidden"), "hint: {text}");
         assert!(text.contains("alt+j"), "custom wake key: {text}");
         assert!(!text.contains('╭'), "no box while hidden: {text}");
+
+        // Even if mode was Settings when hidden, the hidden hint wins.
+        app.mode = Mode::Settings(Box::new(xconsoler_core::settings::new()));
+        let hidden_settings = draw_once(&app);
+        assert!(hidden_settings.contains("hidden"), "hidden settings: {hidden_settings}");
+        assert!(!hidden_settings.contains("Settings"), "zombie settings rendered: {hidden_settings}");
     }
 
     #[test]

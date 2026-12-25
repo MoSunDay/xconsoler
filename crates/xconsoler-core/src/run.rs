@@ -38,13 +38,15 @@ pub fn execute_with_hooks(
     let rest = parts.next().unwrap_or("").trim().to_string();
 
     // Direct Candidate::App execution: covers both `<app-alias> <query>`
-    // (when `rest` is not a registered shortcut key) and bare application queries.
+    // (when `rest` is not a registered shortcut key) and bare application queries,
+    // including promoted History rows whose target is an installed app.
     let head_def = alias::resolve(&app.aliases, head).cloned();
     let app_candidate = match &head_def {
         Some(def) if exec::uses_native_app(def, platform) && !def.shortcuts.contains_key(&rest) => {
-            selected_app_meta(app).map(|meta| (def.name.clone(), meta))
+            selected_app_meta(app, !rest.is_empty(), platform).map(|meta| (def.name.clone(), meta))
         }
-        None => selected_app_meta(app).map(|meta| (default_app_alias_name(app), meta)),
+        None => selected_app_meta(app, true, platform)
+            .map(|meta| (selected_app_alias_name(app, platform), meta)),
         Some(_) => None,
     };
     if let Some((alias_name, meta)) = app_candidate {
@@ -54,16 +56,17 @@ pub fn execute_with_hooks(
     }
 
     // 1. "<alias> <shortcut>": a resolving head wins; `rest` is the input,
-    //    except when the cursor sits on one of that alias's shortcut rows.
+    //    except when the cursor sits on one of that alias's shortcut rows or
+    //    a matching history row for a non-empty partial.
     // 2. Otherwise the selected candidate decides (shortcut => its key, mapped
     //    at run time; history => recorded alias + input). Errors surface as a
     //    status line.
     let target: Result<(AliasDef, String), String> = match head_def {
-        Some(def) => match shortcut_override(app, &def, &rest) {
+        Some(def) => match shortcut_override(app, &def, &rest, platform) {
             Some(key) => Ok((def, key)),
             None => Ok((def, rest)),
         },
-        None => selected_target(app),
+        None => selected_target(app, platform),
     };
     let (def, input) = match target {
         Ok(t) => t,
@@ -72,13 +75,48 @@ pub fn execute_with_hooks(
             return;
         }
     };
+    dispatch_resolved_target(app, &def, &input, platform, path, hooks, activation_token);
+}
 
+/// Directly execute the currently highlighted candidate (used by `QuickSelect`
+/// so pressing `Ctrl+1..9` / `Alt+1..9` always runs the exact displayed row
+/// rather than re-interpreting `app.input` as literal text).
+pub fn execute_selected_candidate(
+    app: &mut App,
+    platform: Platform,
+    path: &Path,
+    hooks: &PlatformHooks,
+    activation_token: Option<&str>,
+) {
+    if let Some(meta) = selected_app_meta(app, true, platform) {
+        let alias_name = selected_app_alias_name(app, platform);
+        let outcome = (hooks.launch_app)(&meta, activation_token);
+        finish_outcome(app, &alias_name, &meta.name, outcome, path);
+        return;
+    }
+    match selected_target(app, platform) {
+        Ok((def, input)) => {
+            dispatch_resolved_target(app, &def, &input, platform, path, hooks, activation_token)
+        }
+        Err(msg) => app.status = Some((false, msg)),
+    }
+}
+
+fn dispatch_resolved_target(
+    app: &mut App,
+    def: &AliasDef,
+    input: &str,
+    platform: Platform,
+    path: &Path,
+    hooks: &PlatformHooks,
+    activation_token: Option<&str>,
+) {
     // Registered shortcuts (`br baidu`): the command sees the mapped value,
     // while history keeps the raw text so the shorthand stays replayable.
-    let run_input = exec::resolve_shortcuts(&def, &input);
+    let run_input = exec::resolve_shortcuts(def, input);
     // A native clipboard alias carries base64: only the text actually
     // published is decoded, while history keeps the input as typed.
-    let native_clip = exec::uses_native_clipboard(&def, platform);
+    let native_clip = exec::uses_native_clipboard(def, platform);
     let payload = clipboard_payload(native_clip, &run_input);
 
     let outcome = if native_clip {
@@ -90,48 +128,55 @@ pub fn execute_with_hooks(
                 Err(e) => ExecOutcome::Failure(e),
             }
         }
-    } else if exec::uses_native_app(&def, platform) && payload.trim().contains("://") {
+    } else if exec::uses_native_plugin(def, platform) {
+        exec::run_native_plugin_with_clipboard(
+            def,
+            &payload,
+            platform,
+            hooks.copy_clipboard.as_ref(),
+        )
+    } else if exec::uses_native_app(def, platform) && payload.trim().contains("://") {
         (hooks.open_url)(payload.trim())
-    } else if exec::uses_native_app(&def, platform) {
+    } else if exec::uses_native_app(def, platform) {
         let query = payload.trim();
-        let matched = app.apps.iter().find(|meta| {
-            meta.name.eq_ignore_ascii_case(query)
-                || meta.id.eq_ignore_ascii_case(query)
-                || meta
-                    .exec_hint
-                    .as_deref()
-                    .is_some_and(|e| e.eq_ignore_ascii_case(query))
-        });
+        let matched = find_app_meta(&app.apps, query);
         match matched {
             Some(meta) => (hooks.launch_app)(meta, activation_token),
-            None => exec::run_alias(&def, &payload, platform),
+            None => exec::run_alias(def, &payload, platform),
         }
     } else {
-        exec::run_alias(&def, &payload, platform)
+        exec::run_alias(def, &payload, platform)
     };
-    finish_outcome(app, &def.name, &input, outcome, path);
+    finish_outcome(app, &def.name, input, outcome, path);
 }
 
 fn finish_outcome(app: &mut App, alias_name: &str, input: &str, outcome: ExecOutcome, path: &Path) {
     match outcome {
-        ExecOutcome::Success(_) => {
+        ExecOutcome::Success(msg) => {
             history::record(&mut app.store, alias_name, input, now_secs());
             let shown = if input.trim().is_empty() {
                 alias_name.to_string()
             } else {
                 input.to_string()
             };
+            let copy_failed = msg.contains("(copy failed:");
+            let prefix = format!("{alias_name} ok:");
+            let ok_text = if msg.starts_with(&prefix) {
+                msg
+            } else {
+                format!("{alias_name} ok: {shown}")
+            };
             crate::app::set_input(app, String::new());
             app.status = Some(match storage::save(path, &app.store) {
-                Ok(()) => (true, format!("{alias_name} ok: {shown}")),
+                Ok(()) => (!copy_failed, ok_text),
                 Err(e) => (
                     false,
                     format!("{alias_name} ran, but saving history failed: {e}"),
                 ),
             });
-            // Desktop-launcher semantics: a completed run dismisses the bar
-            // in every mode (Spotlight-style); the wake key resummons it.
-            app.quit = true;
+            // Keep the bar open when a generated password failed to copy to
+            // clipboard so the user can still read it on the status line.
+            app.quit = !copy_failed;
         }
         ExecOutcome::Started(msg) => {
             app.status = Some((true, format!("{msg} (still running; not recorded)")));
@@ -143,41 +188,107 @@ fn finish_outcome(app: &mut App, alias_name: &str, input: &str, outcome: ExecOut
     }
 }
 
-/// Resolve the highlighted `Candidate::App` back to its cached [`AppCandidateMeta`].
-fn selected_app_meta(app: &App) -> Option<AppCandidateMeta> {
-    let Candidate::App { id, source, .. } = state::selected(app)? else {
-        return None;
-    };
-    app.apps
-        .iter()
-        .find(|m| m.id == id && m.source == source)
-        .or_else(|| app.apps.iter().find(|m| m.id == id))
-        .cloned()
+fn eq_ci(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
-fn default_app_alias_name(app: &App) -> String {
+pub(crate) fn find_app_meta<'a>(apps: &'a [AppCandidateMeta], query: &str) -> Option<&'a AppCandidateMeta> {
+    apps.iter().find(|meta| {
+        eq_ci(&meta.name, query)
+            || eq_ci(&meta.id, query)
+            || meta.exec_hint.as_deref().is_some_and(|e| {
+                eq_ci(e, query)
+                    || hooks::exec_basename(e)
+                        .as_deref()
+                        .is_some_and(|b| eq_ci(b, query))
+            })
+    })
+}
+
+/// Resolve the highlighted `Candidate::App` (or an app-alias `Candidate::History`
+/// when `allow_history_app` is true) back to its cached [`AppCandidateMeta`].
+pub(crate) fn selected_app_meta(
+    app: &App,
+    allow_history_app: bool,
+    platform: Platform,
+) -> Option<AppCandidateMeta> {
+    match state::selected(app)? {
+        Candidate::App { id, source, .. } => app
+            .apps
+            .iter()
+            .find(|m| m.id == id && m.source == source)
+            .or_else(|| app.apps.iter().find(|m| m.id == id))
+            .cloned(),
+        Candidate::History { idx } if allow_history_app => {
+            let entry = app.store.history.get(idx)?;
+            let def = alias::resolve(&app.aliases, &entry.alias)?;
+            if !exec::uses_native_app(def, platform) {
+                return None;
+            }
+            let raw = entry.input();
+            let resolved = exec::resolve_shortcuts(def, &raw);
+            if resolved.trim().contains("://") {
+                return None;
+            }
+            find_app_meta(&app.apps, resolved.trim()).cloned()
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn selected_app_alias_name(app: &App, platform: Platform) -> String {
+    match state::selected(app) {
+        Some(Candidate::History { idx }) => app
+            .store
+            .history
+            .get(idx)
+            .map(|e| e.alias.clone())
+            .unwrap_or_else(|| default_app_alias_name(app, platform)),
+        _ => default_app_alias_name(app, platform),
+    }
+}
+
+pub(crate) fn default_app_alias_name(app: &App, platform: Platform) -> String {
     app.aliases
         .iter()
-        .find(|d| {
-            d.linux.as_deref().is_some_and(crate::launch::is_native)
-                || d.macos.as_deref().is_some_and(crate::launch::is_native)
-        })
+        .find(|d| exec::uses_native_app(d, platform))
         .map(|d| d.name.clone())
         .unwrap_or_else(|| "app".to_string())
 }
 
 /// Head resolved but `rest` is not an exact key: the highlighted shortcut row
-/// decides, so Up/Down + Enter works for the `br b` picker flow.
-fn shortcut_override(app: &App, def: &AliasDef, rest: &str) -> Option<String> {
-    if def.shortcuts.contains_key(rest.trim()) {
+/// (or matching history row for a non-empty partial) decides, so Up/Down + Enter
+/// works for the `br b` picker flow even after history deduplicates the shortcut.
+pub(crate) fn shortcut_override(
+    app: &App,
+    def: &AliasDef,
+    rest: &str,
+    platform: Platform,
+) -> Option<String> {
+    let trimmed = rest.trim();
+    if def.shortcuts.contains_key(trimmed) {
         return None;
     }
     match state::selected(app) {
-        // The shortcut KEY travels on as the input, so
-        // `exec::resolve_shortcuts` maps it and history keeps the replayable
-        // shorthand (`br baidu`, not a URL).
         Some(Candidate::Shortcut { alias, key }) if alias.eq_ignore_ascii_case(&def.name) => {
             Some(key)
+        }
+        Some(Candidate::History { idx }) if !trimmed.is_empty() => {
+            let entry = app.store.history.get(idx)?;
+            if !entry.alias.eq_ignore_ascii_case(&def.name) {
+                return None;
+            }
+            let input = entry.input();
+            if def.shortcuts.contains_key(input.trim()) || exec::uses_native_app(def, platform) {
+                Some(input)
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -185,7 +296,7 @@ fn shortcut_override(app: &App, def: &AliasDef, rest: &str) -> Option<String> {
 
 /// Target resolution via the selected candidate. `Err` carries the message
 /// for the status line (no match / dangling alias name).
-fn selected_target(app: &App) -> Result<(AliasDef, String), String> {
+pub(crate) fn selected_target(app: &App, platform: Platform) -> Result<(AliasDef, String), String> {
     match state::selected(app) {
         // The shortcut KEY travels on as the input (mirroring
         // `shortcut_override`), so `exec::resolve_shortcuts` maps it and
@@ -205,10 +316,13 @@ fn selected_target(app: &App) -> Result<(AliasDef, String), String> {
             }
             None => Err("no match".to_string()),
         },
-        Some(Candidate::App { name, .. }) => match alias::resolve(&app.aliases, "app") {
-            Some(def) => Ok((def.clone(), name)),
-            None => Err("no match".to_string()),
-        },
+        Some(Candidate::App { name, .. }) => {
+            let app_alias = default_app_alias_name(app, platform);
+            match alias::resolve(&app.aliases, &app_alias) {
+                Some(def) => Ok((def.clone(), name)),
+                None => Err("no match".to_string()),
+            }
+        }
         None => Err("no match".to_string()),
     }
 }
@@ -221,7 +335,7 @@ fn selected_target(app: &App) -> Result<(AliasDef, String), String> {
 /// stays base64 and a replay decodes it again the same way. `decode_b64`
 /// returns invalid base64 (ordinary plain text) unchanged, so `cd hello`
 /// keeps working. Every other alias publishes its resolved input verbatim.
-fn clipboard_payload(native: bool, run_input: &str) -> String {
+pub(crate) fn clipboard_payload(native: bool, run_input: &str) -> String {
     if native {
         storage::decode_b64(run_input)
     } else {
@@ -229,7 +343,7 @@ fn clipboard_payload(native: bool, run_input: &str) -> String {
     }
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -405,7 +519,7 @@ mod tests {
         let def = alias::resolve(&app.aliases, "t").expect("t resolves");
         // A cursor parked on another row must not change what `t baidu` does.
         app.cursor = 1;
-        assert_eq!(shortcut_override(&app, def, "baidu"), None);
+        assert_eq!(shortcut_override(&app, def, "baidu", Platform::Linux), None);
         apply(&mut app, Action::Execute, Platform::Linux, &path);
         assert_eq!(app.status, Some((true, "t ok: baidu".to_string())));
     }

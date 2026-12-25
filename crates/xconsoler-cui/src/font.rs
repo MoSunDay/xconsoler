@@ -1,10 +1,11 @@
-//! Pure-Rust monospace + CJK font stack over `fontdb` + `ab_glyph` +
-//! `ab_glyph_rasterizer` (zero fontconfig / Cairo / Pango / FFI).
+//! Pure-Rust monospace + CJK font stack over `ab_glyph` + `ab_glyph_rasterizer`
+//! + zero-alloc OpenType `.ttc` parser (zero `fontdb` / fontconfig / Cairo / Pango / FFI).
 //!
 //! Shares deduplicated font buffers across `Mono` and `Ui` roles, selects a
-//! single best Regular/SC face per `.ttc` collection, separates lightweight
-//! advance-width caching from glyph bitmap rasterization, and provides
-//! single-pass ellipsis eliding and click-to-caret index mapping.
+//! single best Regular/SC face per `.ttc` collection, uses direct-indexed
+//! per-size ASCII [`SizePage`] tables (O(1) array lookup, zero hashing) plus
+//! bounded non-ASCII caches, and provides single-pass ellipsis eliding and
+//! click-to-caret index mapping.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,7 +16,6 @@ use ab_glyph::{
     point, Font as _, FontRef, GlyphId, Outline, OutlineCurve, PxScaleFactor, ScaleFont as _,
 };
 use ab_glyph_rasterizer::Rasterizer;
-use fontdb::{Database, Source, Stretch, Style};
 
 pub use crate::font_discover::{discover_font_paths, system_font_dirs};
 use crate::scene::FontRole;
@@ -27,7 +27,7 @@ const MAX_CACHED_ADVANCES: usize = 8192;
 struct LoadedFace {
     // Drop order: `font` borrows `_data`, so `font` must be declared first.
     font: FontRef<'static>,
-    _data: Arc<Vec<u8>>,
+    _data: Arc<crate::font_cache::FontBytes>,
 }
 
 /// Lazily loaded font face shared across `Mono` and `Ui` roles via `OnceLock`.
@@ -44,10 +44,10 @@ fn get_face(face: &LazyFace) -> Option<&LoadedFace> {
         .as_ref()
 }
 
-fn load_face(data: Arc<Vec<u8>>, index: u32) -> Option<LoadedFace> {
+fn load_face(data: Arc<crate::font_cache::FontBytes>, index: u32) -> Option<LoadedFace> {
     let bytes = data.as_slice();
-    // SAFETY: `_data` keeps the bytes alive for the lifetime of `LoadedFace`
-    // and is dropped strictly after `font` (field declaration order).
+    // SAFETY: `_data` keeps the bytes (heap or read-only mmap) alive for the
+    // lifetime of `LoadedFace` and is dropped strictly after `font`.
     let static_bytes: &'static [u8] =
         unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
     let font = FontRef::try_from_slice_and_index(static_bytes, index).ok()?;
@@ -97,10 +97,22 @@ pub struct ShapedLine {
     pub glyphs: Vec<PositionedGlyph>,
 }
 
-/// Pure-Rust font fallback stack with split advance + bitmap caches.
+struct SizePage {
+    role_ui: bool,
+    px: u32,
+    ascent_px: i32,
+    descent_px: i32,
+    ellipsis_adv: f32,
+    ascii_adv: [f32; 128],
+    ascii_glyphs: Box<[Option<CachedGlyph>; 128]>,
+}
+
+/// Pure-Rust font fallback stack with direct-indexed ASCII size pages and
+/// bounded non-ASCII advance + bitmap caches.
 pub struct CuiFontStack {
     mono_faces: Vec<LazyFace>,
     ui_faces: Vec<LazyFace>,
+    pages: RefCell<Vec<SizePage>>,
     advances: RefCell<HashMap<GlyphCacheKey, f32>>,
     cache: RefCell<HashMap<GlyphCacheKey, CachedGlyph>>,
 }
@@ -149,15 +161,41 @@ pub fn from_font_paths(mono_paths: &[&Path], ui_paths: &[&Path]) -> CuiFontStack
     CuiFontStack {
         mono_faces,
         ui_faces,
+        pages: RefCell::new(Vec::with_capacity(8)),
         advances: RefCell::new(HashMap::new()),
         cache: RefCell::new(HashMap::new()),
     }
 }
 
+fn ensure_page_idx(stack: &CuiFontStack, role: FontRole, px: u32) -> usize {
+    let role_ui = matches!(role, FontRole::Ui);
+    let mut pages = stack.pages.borrow_mut();
+    if let Some(pos) = pages
+        .iter()
+        .position(|p| p.role_ui == role_ui && p.px == px)
+    {
+        return pos;
+    }
+    let (ascent_px, descent_px) = line_metrics(faces_for(stack, role), px);
+    let idx = pages.len();
+    pages.push(SizePage {
+        role_ui,
+        px,
+        ascent_px,
+        descent_px,
+        ellipsis_adv: f32::NAN,
+        ascii_adv: [f32::NAN; 128],
+        ascii_glyphs: Box::new(std::array::from_fn(|_| None)),
+    });
+    idx
+}
+
 /// Fast vertical line height in pixels for `(px, role)` without glyph shaping.
 pub fn line_height(stack: &CuiFontStack, px: u32, role: FontRole) -> u32 {
-    let (ascent, descent) = line_metrics(faces_for(stack, role), px.max(1));
-    (ascent + descent).max(1) as u32
+    let idx = ensure_page_idx(stack, role, px.max(1));
+    let pages = stack.pages.borrow();
+    let p = &pages[idx];
+    (p.ascent_px + p.descent_px).max(1) as u32
 }
 
 /// Measure total horizontal pixel advance of `text` at `px` pixels without
@@ -167,9 +205,24 @@ pub fn measure_text(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -
         return 0;
     }
     let px = px.max(1);
+    let page_idx = ensure_page_idx(stack, role, px);
     let mut pen = 0.0_f32;
+    if text.is_ascii() {
+        let mut pages = stack.pages.borrow_mut();
+        let page = &mut pages[page_idx];
+        let faces = faces_for(stack, role);
+        for &b in text.as_bytes() {
+            let mut adv = page.ascii_adv[b as usize];
+            if adv.is_nan() {
+                adv = compute_advance(faces, b as char, px);
+                page.ascii_adv[b as usize] = adv;
+            }
+            pen += adv;
+        }
+        return pen.round().max(0.0) as u32;
+    }
     for ch in text.chars() {
-        pen += lookup_advance(stack, role, ch, px);
+        pen += lookup_advance_with_page(stack, role, ch, px, page_idx);
     }
     pen.round().max(0.0) as u32
 }
@@ -180,11 +233,15 @@ pub fn shape_line(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -> 
         return ShapedLine::default();
     }
     let px = px.max(1);
-    let (ascent_px, descent_px) = line_metrics(faces_for(stack, role), px);
+    let page_idx = ensure_page_idx(stack, role, px);
+    let (ascent_px, descent_px) = {
+        let pages = stack.pages.borrow();
+        (pages[page_idx].ascent_px, pages[page_idx].descent_px)
+    };
     let mut glyphs = Vec::with_capacity(text.len());
     let mut pen_x = 0.0_f32;
     for ch in text.chars() {
-        let g = lookup_glyph(stack, role, ch, px);
+        let g = lookup_glyph_with_page(stack, role, ch, px, page_idx);
         if g.w > 0 && g.h > 0 {
             glyphs.push(PositionedGlyph {
                 x: pen_x.round() as i32 + g.dx,
@@ -204,12 +261,26 @@ pub fn shape_line(stack: &CuiFontStack, text: &str, px: u32, role: FontRole) -> 
     }
 }
 
-/// Zero-allocation glyph callback used by `raster.rs` to draw text runs directly.
+/// Zero-allocation glyph callback used by `voice/canvas.rs` without X clipping.
 pub(crate) fn for_each_raster_glyph(
     stack: &CuiFontStack,
     text: &str,
     px: u32,
     role: FontRole,
+    f: impl FnMut(i32, i32, &CachedGlyph),
+) {
+    for_each_raster_glyph_until_x(stack, text, px, role, 0, i32::MAX, f);
+}
+
+/// Zero-allocation glyph callback used by `raster.rs` to draw text runs directly,
+/// stopping early once the pen passes `clip_x1` in physical pixels.
+pub(crate) fn for_each_raster_glyph_until_x(
+    stack: &CuiFontStack,
+    text: &str,
+    px: u32,
+    role: FontRole,
+    origin_x: i32,
+    clip_x1: i32,
     mut f: impl FnMut(i32, i32, &CachedGlyph),
 ) {
     if text.is_empty() {
@@ -217,9 +288,52 @@ pub(crate) fn for_each_raster_glyph(
     }
     let px = px.max(1);
     let role_ui = matches!(role, FontRole::Ui);
-    let (ascent_px, _) = line_metrics(faces_for(stack, role), px);
+    let page_idx = ensure_page_idx(stack, role, px);
+    let ascent_px = stack.pages.borrow()[page_idx].ascent_px;
+    let stop_pen = (clip_x1 - origin_x) as f32 + (px as f32);
     let mut pen_x = 0.0_f32;
+
+    if text.is_ascii() {
+        let faces = faces_for(stack, role);
+        let mut pages = stack.pages.borrow_mut();
+        let page = &mut pages[page_idx];
+        for &b in text.as_bytes() {
+            if pen_x >= stop_pen {
+                break;
+            }
+            let slot = &mut page.ascii_glyphs[b as usize];
+            let g = slot.get_or_insert_with(|| {
+                let built = rasterize_char(faces, b as char, px);
+                page.ascii_adv[b as usize] = built.advance;
+                built
+            });
+            if g.w > 0 && g.h > 0 {
+                f(pen_x.round() as i32 + g.dx, ascent_px + g.dy, g);
+            }
+            pen_x += g.advance;
+        }
+        return;
+    }
+
     for ch in text.chars() {
+        if pen_x >= stop_pen {
+            break;
+        }
+        if ch.is_ascii() {
+            let b = ch as usize;
+            let mut pages = stack.pages.borrow_mut();
+            let page = &mut pages[page_idx];
+            let g = page.ascii_glyphs[b].get_or_insert_with(|| {
+                let built = rasterize_char(faces_for(stack, role), ch, px);
+                page.ascii_adv[b] = built.advance;
+                built
+            });
+            if g.w > 0 && g.h > 0 {
+                f(pen_x.round() as i32 + g.dx, ascent_px + g.dy, g);
+            }
+            pen_x += g.advance;
+            continue;
+        }
         let key = GlyphCacheKey { role_ui, ch, px };
         let mut hit_adv = None;
         {
@@ -243,6 +357,11 @@ pub(crate) fn for_each_raster_glyph(
     }
 }
 
+/// Exact unrounded pixel advance for a single character at `px` logical pixels.
+pub fn char_advance_f32(stack: &CuiFontStack, ch: char, px: u32, role: FontRole) -> f32 {
+    lookup_advance(stack, role, ch, px.max(1))
+}
+
 /// Single-pass truncation to fit within `max_px` pixels, appending `…` when cut
 /// (stops immediately upon exceeding `max_px`, never measuring discarded tails).
 pub fn elide_to_px(
@@ -257,21 +376,50 @@ pub fn elide_to_px(
     }
     let px = px.max(1);
     let limit = max_px as f32;
-    let ell_w = lookup_advance(stack, role, '…', px);
+    let page_idx = ensure_page_idx(stack, role, px);
+    let ell_w = {
+        let mut pages = stack.pages.borrow_mut();
+        let p = &mut pages[page_idx];
+        if p.ellipsis_adv.is_nan() {
+            p.ellipsis_adv = compute_advance(faces_for(stack, role), '…', px);
+        }
+        p.ellipsis_adv
+    };
     let budget = (limit - ell_w).max(0.0);
 
     let mut used = 0.0_f32;
     let mut cut_byte = 0usize;
     let mut overflowed = false;
-    for (byte_idx, ch) in text.char_indices() {
-        let adv = lookup_advance(stack, role, ch, px);
-        if used + adv <= budget {
-            cut_byte = byte_idx + ch.len_utf8();
+    if text.is_ascii() {
+        let faces = faces_for(stack, role);
+        let mut pages = stack.pages.borrow_mut();
+        let page = &mut pages[page_idx];
+        for (byte_idx, &b) in text.as_bytes().iter().enumerate() {
+            let mut adv = page.ascii_adv[b as usize];
+            if adv.is_nan() {
+                adv = compute_advance(faces, b as char, px);
+                page.ascii_adv[b as usize] = adv;
+            }
+            if used + adv <= budget {
+                cut_byte = byte_idx + 1;
+            }
+            used += adv;
+            if used.round() > limit {
+                overflowed = true;
+                break;
+            }
         }
-        used += adv;
-        if used.round() > limit {
-            overflowed = true;
-            break;
+    } else {
+        for (byte_idx, ch) in text.char_indices() {
+            let adv = lookup_advance_with_page(stack, role, ch, px, page_idx);
+            if used + adv <= budget {
+                cut_byte = byte_idx + ch.len_utf8();
+            }
+            used += adv;
+            if used.round() > limit {
+                overflowed = true;
+                break;
+            }
         }
     }
     if !overflowed {
@@ -298,9 +446,27 @@ pub fn x_to_char_index(
         return 0;
     }
     let px = px.max(1);
+    let page_idx = ensure_page_idx(stack, role, px);
     let mut pen = 0.0_f32;
+    if text.is_ascii() {
+        let faces = faces_for(stack, role);
+        let mut pages = stack.pages.borrow_mut();
+        let page = &mut pages[page_idx];
+        for (idx, &b) in text.as_bytes().iter().enumerate() {
+            let mut adv = page.ascii_adv[b as usize];
+            if adv.is_nan() {
+                adv = compute_advance(faces, b as char, px);
+                page.ascii_adv[b as usize] = adv;
+            }
+            if rel_x < pen + adv * 0.5 {
+                return idx;
+            }
+            pen += adv;
+        }
+        return text.len();
+    }
     for (idx, ch) in text.chars().enumerate() {
-        let adv = lookup_advance(stack, role, ch, px);
+        let adv = lookup_advance_with_page(stack, role, ch, px, page_idx);
         if rel_x < pen + adv * 0.5 {
             return idx;
         }
@@ -333,26 +499,18 @@ fn line_metrics(faces: &[LazyFace], px: u32) -> (i32, i32) {
 fn insert_advance(stack: &CuiFontStack, key: GlyphCacheKey, adv: f32) {
     let mut cache = stack.advances.borrow_mut();
     if cache.len() >= MAX_CACHED_ADVANCES {
-        cache.retain(|k, _| k.ch.is_ascii());
-        if cache.len() >= MAX_CACHED_ADVANCES / 2 {
-            cache.clear();
-        }
+        let mut keep = true;
+        cache.retain(|_, _| {
+            keep = !keep;
+            keep
+        });
     }
     cache.insert(key, adv);
 }
 
-fn lookup_advance(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> f32 {
-    let key = GlyphCacheKey {
-        role_ui: matches!(role, FontRole::Ui),
-        ch,
-        px,
-    };
-    if let Some(&adv) = stack.advances.borrow().get(&key) {
-        return adv;
-    }
-    let faces = faces_for(stack, role);
+fn compute_advance(faces: &[LazyFace], ch: char, px: u32) -> f32 {
     let px_f = px as f32;
-    let adv = faces
+    faces
         .iter()
         .find_map(|lf| {
             let face = get_face(lf)?;
@@ -363,12 +521,65 @@ fn lookup_advance(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> f3
         .unwrap_or_else(|| {
             let w = (px_f * 0.65).round().max(4.0);
             w + 2.0
-        });
+        })
+}
+
+fn lookup_advance_with_page(
+    stack: &CuiFontStack,
+    role: FontRole,
+    ch: char,
+    px: u32,
+    page_idx: usize,
+) -> f32 {
+    if ch.is_ascii() {
+        let b = ch as usize;
+        let mut pages = stack.pages.borrow_mut();
+        let page = &mut pages[page_idx];
+        let adv = page.ascii_adv[b];
+        if !adv.is_nan() {
+            return adv;
+        }
+        let computed = compute_advance(faces_for(stack, role), ch, px);
+        page.ascii_adv[b] = computed;
+        return computed;
+    }
+    let key = GlyphCacheKey {
+        role_ui: matches!(role, FontRole::Ui),
+        ch,
+        px,
+    };
+    if let Some(&adv) = stack.advances.borrow().get(&key) {
+        return adv;
+    }
+    let adv = compute_advance(faces_for(stack, role), ch, px);
     insert_advance(stack, key, adv);
     adv
 }
 
-fn lookup_glyph(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> CachedGlyph {
+fn lookup_advance(stack: &CuiFontStack, role: FontRole, ch: char, px: u32) -> f32 {
+    let page_idx = ensure_page_idx(stack, role, px);
+    lookup_advance_with_page(stack, role, ch, px, page_idx)
+}
+
+fn lookup_glyph_with_page(
+    stack: &CuiFontStack,
+    role: FontRole,
+    ch: char,
+    px: u32,
+    page_idx: usize,
+) -> CachedGlyph {
+    if ch.is_ascii() {
+        let b = ch as usize;
+        let mut pages = stack.pages.borrow_mut();
+        let page = &mut pages[page_idx];
+        return page.ascii_glyphs[b]
+            .get_or_insert_with(|| {
+                let built = rasterize_char(faces_for(stack, role), ch, px);
+                page.ascii_adv[b] = built.advance;
+                built
+            })
+            .clone();
+    }
     let key = GlyphCacheKey {
         role_ui: matches!(role, FontRole::Ui),
         ch,
@@ -385,10 +596,11 @@ fn rasterize_and_cache(stack: &CuiFontStack, role: FontRole, key: GlyphCacheKey)
     {
         let mut cache = stack.cache.borrow_mut();
         if cache.len() >= MAX_CACHED_GLYPHS {
-            cache.retain(|k, _| k.ch.is_ascii());
-            if cache.len() >= MAX_CACHED_GLYPHS / 2 {
-                cache.clear();
-            }
+            let mut keep = true;
+            cache.retain(|_, _| {
+                keep = !keep;
+                keep
+            });
         }
         cache.insert(key, built.clone());
     }
@@ -438,13 +650,15 @@ fn rasterize_outline(
     let outline: Outline = font.outline(id)?;
     let factor: PxScaleFactor = font.as_scaled(ab_px).scale_factor();
     let bounds = outline.px_bounds(factor, point(0.0, 0.0));
-    let w = (bounds.max.x - bounds.min.x).ceil().max(0.0) as usize;
-    let h = (bounds.max.y - bounds.min.y).ceil().max(0.0) as usize;
+    let min_x = bounds.min.x.floor();
+    let min_y = bounds.min.y.floor();
+    let w = (bounds.max.x.ceil() - min_x).max(0.0) as usize;
+    let h = (bounds.max.y.ceil() - min_y).max(0.0) as usize;
     if w == 0 || h == 0 {
         return None;
     }
-    let ox = -bounds.min.x;
-    let oy = -bounds.min.y;
+    let ox = -min_x;
+    let oy = -min_y;
     let map = |x: f32, y: f32| point(x * factor.horizontal + ox, -y * factor.vertical + oy);
     let mut rast = Rasterizer::new(w, h);
     for curve in &outline.curves {
@@ -466,13 +680,7 @@ fn rasterize_outline(
         let i = y as usize * w + x as usize;
         cov[i] = cov[i].saturating_add((a * 255.0).round().clamp(0.0, 255.0) as u8);
     });
-    Some((
-        bounds.min.x.floor() as i32,
-        bounds.min.y.floor() as i32,
-        w as u32,
-        h as u32,
-        cov,
-    ))
+    Some((min_x as i32, min_y as i32, w as u32, h as u32, cov))
 }
 
 fn tofu_cached(px: u32) -> CachedGlyph {
@@ -489,7 +697,7 @@ fn tofu_cached(px: u32) -> CachedGlyph {
     }
     CachedGlyph {
         dx: 0,
-        dy: -(h as i32),
+        dy: -((px as f32 * 0.8).round() as i32),
         w,
         h,
         advance: (w + 2) as f32,
@@ -522,37 +730,29 @@ fn is_collection(path: &Path) -> bool {
 }
 
 fn load_best_face_from_path(path: &Path) -> Option<LoadedFace> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = crate::font_cache::load_font_bytes(path)?;
     let data = Arc::new(bytes);
-    let idx = if is_collection(path) {
-        select_best_face_index(&data)
-    } else {
-        0
-    };
-    load_face(data, idx)
+    if is_collection(path) {
+        if let Some(cached) = crate::font_cache::lookup_ttc_face_index(path) {
+            if let Some(face) = load_face(Arc::clone(&data), cached) {
+                return Some(face);
+            }
+        }
+        let resolved = select_best_face_index(&data);
+        crate::font_cache::store_ttc_face_index(path, resolved);
+        if let Some(face) = load_face(Arc::clone(&data), resolved) {
+            return Some(face);
+        }
+        if resolved != 0 {
+            return load_face(data, 0);
+        }
+        return None;
+    }
+    load_face(data, 0)
 }
 
 /// Select the single best Regular/SC face index from a `.ttc`/`.otc`
-/// collection so multi-face CJK collections (e.g. NotoSansCJK 10 faces /
-/// PingFang 18 faces) don't bloat face-fallback scans or RSS.
-fn select_best_face_index(data: &Arc<Vec<u8>>) -> u32 {
-    let mut db = Database::new();
-    db.load_font_source(Source::Binary(data.clone()));
-    let mut order: Vec<(u8, u16, u8, u8, u32)> = db
-        .faces()
-        .map(|f| {
-            let is_sc = f.families.iter().any(|(fam, _)| {
-                fam.ends_with(" SC") || fam.contains(" SC ") || fam.contains("CJK SC")
-            });
-            let weight_dist = f.weight.0.abs_diff(400);
-            let style_pen = u8::from(f.style != Style::Normal);
-            let stretch_pen = u8::from(f.stretch != Stretch::Normal);
-            (u8::from(!is_sc), weight_dist, style_pen, stretch_pen, f.index)
-        })
-        .collect();
-    if order.is_empty() {
-        return 0;
-    }
-    order.sort_unstable();
-    order[0].4
+/// collection using our zero-alloc OpenType table parser (no `fontdb`).
+fn select_best_face_index(data: &Arc<crate::font_cache::FontBytes>) -> u32 {
+    crate::ttc_parse::select_best_face_index(data.as_slice())
 }

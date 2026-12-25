@@ -9,6 +9,7 @@ use std::path::Path;
 use xconsoler_core::action::Action;
 use xconsoler_core::app as core_app;
 use xconsoler_core::commands;
+use xconsoler_core::hooks::{self, PlatformHooks};
 use xconsoler_core::ime;
 use xconsoler_core::input::{key_press, KeyCode, KeyMods, PointerButton, PointerEvent};
 use xconsoler_core::platform::Platform;
@@ -36,6 +37,34 @@ pub fn apply_pointer(
     platform: Platform,
     store_path: &Path,
 ) -> PointerOutcome {
+    let default_hooks = hooks::standalone_hooks(platform);
+    apply_pointer_with_hooks(
+        app,
+        view,
+        scene,
+        fonts,
+        theme,
+        event,
+        platform,
+        store_path,
+        &default_hooks,
+    )
+}
+
+/// Apply one logical-coordinate [`PointerEvent`] using caller-supplied
+/// [`PlatformHooks`] (so palette clicks respect injected host hooks).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_pointer_with_hooks(
+    app: &mut App,
+    view: &mut CuiViewState,
+    scene: &CuiScene,
+    fonts: &CuiFontStack,
+    theme: &CuiTheme,
+    event: PointerEvent,
+    platform: Platform,
+    store_path: &Path,
+    platform_hooks: &PlatformHooks,
+) -> PointerOutcome {
     match event {
         PointerEvent::Move { x, y } => {
             let next = hit_test(scene, x, y);
@@ -62,8 +91,12 @@ pub fn apply_pointer(
             delta_y, discrete, ..
         } => {
             let step = accumulate_scroll_step(view, delta_y, discrete, theme.typo.row_h);
+            let moved = step != 0 && scroll_by(app, view, step);
+            if moved {
+                crate::views::sync_scroll_offset(app, view, theme);
+            }
             PointerOutcome {
-                dirty: step != 0 && scroll_by(app, view, step),
+                dirty: moved,
                 ..PointerOutcome::default()
             }
         }
@@ -75,7 +108,17 @@ pub fn apply_pointer(
             let Some(target) = hit_test(scene, x, y) else {
                 return PointerOutcome::default();
             };
-            apply_click(app, view, target, x, fonts, theme, platform, store_path)
+            apply_click(
+                app,
+                view,
+                target,
+                x,
+                fonts,
+                theme,
+                platform,
+                store_path,
+                platform_hooks,
+            )
         }
         PointerEvent::Down { .. } | PointerEvent::Up { .. } => PointerOutcome::default(),
     }
@@ -91,6 +134,7 @@ fn apply_click(
     theme: &CuiTheme,
     platform: Platform,
     store_path: &Path,
+    platform_hooks: &PlatformHooks,
 ) -> PointerOutcome {
     let mut out = PointerOutcome {
         dirty: true,
@@ -98,6 +142,11 @@ fn apply_click(
     };
     match target {
         HitTarget::InputField { text_x } => {
+            // Commit any active IME preedit before computing click-to-caret so
+            // preedit text is neither orphaned nor shifts post-caret clicks.
+            if ime::is_composing(&view.ime) {
+                crate::interaction::commit_active_preedit(app, view);
+            }
             let rel = lx - text_x as f32;
             let sz = theme.typo.font_size_px;
             match &mut app.mode {
@@ -132,18 +181,31 @@ fn apply_click(
         }
         HitTarget::ModeBadge => {
             app.palette = if app.palette.is_some() { None } else { Some(0) };
+            view.ime = ime::cancel_preedit(&view.ime);
             view.scroll_offset = 0;
         }
         HitTarget::CandidateRow(idx) => {
             app.cursor = idx;
+            view.ime = ime::cancel_preedit(&view.ime);
             out.trigger_execute = true;
+            out.execute_selected = true;
         }
         HitTarget::PaletteRow(idx) => {
             app.palette = Some(idx);
-            core_app::apply(app, Action::PaletteAccept, platform, store_path);
+            view.ime = ime::cancel_preedit(&view.ime);
+            view.scroll_offset = 0;
+            core_app::apply_with_hooks(
+                app,
+                Action::PaletteAccept,
+                platform,
+                store_path,
+                platform_hooks,
+                None,
+            );
             out.quit = app.quit;
         }
         HitTarget::SettingsRow(row) => {
+            view.ime = ime::cancel_preedit(&view.ime);
             if let Mode::Settings(st) = &mut app.mode {
                 **st = if st.cursor == row {
                     settings::toggle_expand_row(st, &app.store, row)
@@ -153,23 +215,30 @@ fn apply_click(
             }
         }
         HitTarget::SettingsAction { row, kind } => {
+            view.ime = ime::cancel_preedit(&view.ime);
             apply_settings_row_action(app, row, kind, store_path);
             out.quit = app.quit;
         }
         HitTarget::SettingsNewAlias => {
+            view.ime = ime::cancel_preedit(&view.ime);
             if let Mode::Settings(st) = &mut app.mode {
                 **st = settings::open_new_alias(st);
             }
         }
         HitTarget::SettingsBack => {
+            view.ime = ime::cancel_preedit(&view.ime);
             app.mode = Mode::Normal;
             view.scroll_offset = 0;
         }
         HitTarget::SettingsFormSubmit => {
+            if ime::is_composing(&view.ime) {
+                crate::interaction::commit_active_preedit(app, view);
+            }
             settings_apply::apply(app, key_press(KeyCode::Enter, KeyMods::NONE), store_path);
             out.quit = app.quit;
         }
         HitTarget::SettingsFormCancel => {
+            view.ime = ime::cancel_preedit(&view.ime);
             settings_apply::apply(app, key_press(KeyCode::Esc, KeyMods::NONE), store_path);
             out.quit = app.quit;
         }
@@ -226,18 +295,18 @@ fn scroll_by(app: &mut App, view: &mut CuiViewState, delta: i32) -> bool {
     match &mut app.mode {
         Mode::Normal => {
             if let Some(sel) = app.palette.as_mut() {
-                let next = (*sel as i32 + delta).clamp(0, max_idx) as usize;
+                let next = (*sel as i32).saturating_add(delta).clamp(0, max_idx) as usize;
                 let changed = next != *sel;
                 *sel = next;
                 return changed;
             }
-            let next = (app.cursor as i32 + delta).clamp(0, max_idx) as usize;
+            let next = (app.cursor as i32).saturating_add(delta).clamp(0, max_idx) as usize;
             let changed = next != app.cursor;
             app.cursor = next;
             changed
         }
         Mode::Settings(st) => {
-            let next = (st.cursor as i32 + delta).clamp(0, max_idx) as usize;
+            let next = (st.cursor as i32).saturating_add(delta).clamp(0, max_idx) as usize;
             let changed = next != st.cursor;
             st.cursor = next;
             if changed {

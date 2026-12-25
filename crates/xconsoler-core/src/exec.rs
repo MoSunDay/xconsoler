@@ -33,11 +33,19 @@ const BG_GRACE_SECS: &str = "1";
 /// and is not produced by a shell itself.
 const BG_STILL_RUNNING: i32 = 125;
 
-/// True when a template backgrounds its own work, i.e. ends in a single `&`
-/// (`&&` is a shell operator, not a backgrounded job).
+/// True when a template backgrounds its own work, i.e. ends in an unescaped
+/// single `&` (`&&` is a shell operator and `\&` is a literal ampersand).
 fn backgrounds(template: &str) -> bool {
     let t = template.trim_end();
-    t.ends_with('&') && !t.ends_with("&&")
+    if !t.ends_with('&') || t.ends_with("&&") {
+        return false;
+    }
+    let backslashes = t[..t.len() - 1]
+        .chars()
+        .rev()
+        .take_while(|&c| c == '\\')
+        .count();
+    backslashes % 2 == 0
 }
 
 /// Probe appended to a backgrounding template. Without it `sh` exits 0 the
@@ -96,27 +104,33 @@ pub fn shell_quote(s: &str) -> String {
 /// no key match, no shortcuts at all, empty rest, or a whitespace-only value —
 /// the trimmed `rest` is returned unchanged, so aliases without registered
 /// shortcuts behave exactly as before.
-pub fn resolve_shortcuts(def: &AliasDef, rest: &str) -> String {
+pub fn resolve_shortcuts_cow<'a>(def: &'a AliasDef, rest: &'a str) -> std::borrow::Cow<'a, str> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return std::borrow::Cow::Borrowed("");
     }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let head = parts.next().unwrap_or("");
     let tail = parts.next().unwrap_or("").trim();
     match def.shortcuts.get(head) {
         Some(value) if !value.trim().is_empty() => {
-            let mut out = value.trim().to_string();
-            if !tail.is_empty() {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
+            let v = value.trim();
+            if tail.is_empty() {
+                std::borrow::Cow::Borrowed(v)
+            } else {
+                let mut out = String::with_capacity(v.len() + 1 + tail.len());
+                out.push_str(v);
+                out.push(' ');
                 out.push_str(tail);
+                std::borrow::Cow::Owned(out)
             }
-            out
         }
-        _ => trimmed.to_string(),
+        _ => std::borrow::Cow::Borrowed(trimmed),
     }
+}
+
+pub fn resolve_shortcuts(def: &AliasDef, rest: &str) -> String {
+    resolve_shortcuts_cow(def, rest).into_owned()
 }
 
 /// The template `def` runs on `platform`: the platform's own non-blank
@@ -147,6 +161,27 @@ pub fn uses_native_clipboard(def: &AliasDef, platform: Platform) -> bool {
 /// (its chosen template is `@native app`).
 pub fn uses_native_app(def: &AliasDef, platform: Platform) -> bool {
     chosen_template(def, platform).is_some_and(launch::is_native)
+}
+
+/// True when `def` dispatches to a built-in native plugin (`@native pw`, …).
+pub fn uses_native_plugin(def: &AliasDef, platform: Platform) -> bool {
+    chosen_template(def, platform).is_some_and(crate::plugins::is_native)
+}
+
+/// Dispatch a built-in native plugin using a caller-supplied clipboard hook.
+pub fn run_native_plugin_with_clipboard(
+    def: &AliasDef,
+    input: &str,
+    platform: Platform,
+    copy: &dyn Fn(&str) -> Result<(), String>,
+) -> ExecOutcome {
+    match chosen_template(def, platform) {
+        Some(t) => crate::plugins::run_native_with_clipboard(t, input, copy),
+        None => ExecOutcome::Failure(format!(
+            "no command configured for {}",
+            platform::name(platform)
+        )),
+    }
 }
 
 /// Run `def` for `input` on `platform`.
@@ -248,21 +283,35 @@ pub fn run_alias(def: &AliasDef, input: &str, platform: Platform) -> ExecOutcome
         Err(e) => return ExecOutcome::Failure(format!("spawn failed: {e}")),
     };
 
-    if needs_stdin {
-        if let Some(stdin) = child.stdin.take() {
-            let mut stdin = stdin;
-            // Inputs are short (clipboard snippets, URLs), so this write
-            // cannot fill the pipe buffer. For very large inputs the write
-            // should happen on a helper thread while stdout/stderr drain,
-            // otherwise the child could block on a full output pipe.
-            let _ = stdin.write_all(input.as_bytes());
-            // stdin drops here, closing the pipe (EOF) for the child
-        }
-    }
+    let stdin_writer = if needs_stdin {
+        child.stdin.take().map(|mut stdin| {
+            let bytes = input.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+        })
+    } else {
+        None
+    };
 
     let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => return ExecOutcome::Failure(format!("wait failed: {e}")),
+        Ok(o) => {
+            let still_running = bg && o.status.code() == Some(BG_STILL_RUNNING);
+            if !still_running {
+                if let Some(handle) = stdin_writer {
+                    let _ = handle.join();
+                }
+            }
+            o
+        }
+        Err(e) => {
+            if !bg {
+                if let Some(handle) = stdin_writer {
+                    let _ = handle.join();
+                }
+            }
+            return ExecOutcome::Failure(format!("wait failed: {e}"));
+        }
     };
 
     if output.status.success() {
@@ -660,15 +709,21 @@ mod tests {
 
     #[test]
     fn the_probe_treats_an_empty_job_pid_as_success() {
-        // `\&` is a literal ampersand, so the shell backgrounds nothing and
-        // leaves `$!` empty -- the `[ -z "$p" ]` branch must call that a
-        // success instead of failing on a `wait` without a pid.
+        // Escaped `\&` is a literal ampersand, not a background operator, so
+        // `backgrounds()` must not append `p=$!` into its argument list.
         let template = "echo a \\&";
-        assert!(backgrounds(template), "the probe must be appended");
+        assert!(!backgrounds(template), "escaped \\& is not a background job");
         match run_alias(&def("bg", template), "", Platform::Linux) {
             ExecOutcome::Success(msg) => assert_eq!(msg, "bg ok"),
             other => panic!("expected success, got {other:?}"),
         }
+        // Directly verify the probe's `[ -z "$p" ]` branch exits 0 when `$!` is empty.
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(format!("true; {}", bg_probe(BG_GRACE_SECS)))
+            .status()
+            .expect("sh probe");
+        assert!(status.success(), "empty $! must exit 0");
     }
 
     #[test]

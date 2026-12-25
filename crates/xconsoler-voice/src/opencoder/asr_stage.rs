@@ -78,13 +78,18 @@ pub fn run(
                     let _ = event_tx.send(OcEvent::BargeIn { count });
                 }
                 let running_now = signals::is_running(signals);
+                if running_now {
+                    // Increment `steer_seq` BEFORE pushing to `cmd_tx` so
+                    // `xc-oc-exec` cannot miss the steer signal if it reads
+                    // or checks cancellation right as the command lands.
+                    signals::request_steer(signals);
+                }
                 let _ = cmd_tx.send(TranscribedCommand {
                     gen: utt.gen,
                     text: text.clone(),
                     steered: running_now,
                 });
                 if running_now {
-                    signals::request_steer(signals);
                     eprintln!("xconsoler-voice: steer requested -> {text}");
                     let _ = event_tx.send(OcEvent::Steering {
                         command: text.clone(),

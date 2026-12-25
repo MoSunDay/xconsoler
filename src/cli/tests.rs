@@ -118,3 +118,12 @@ fn graphical_session_detection_covers_macos_and_linux_consistently() {
     assert!(!has_graphical_session_for(false, None, None, None));
     assert!(!has_graphical_session_for(false, Some("  "), None, None));
 }
+
+#[test]
+fn print_pass_accepts_both_profile_length_orders() {
+    let a = parse_args(&args(&["--print-pass", "strong", "20"])).unwrap();
+    assert_eq!(a.print_pass.as_deref(), Some("strong 20"));
+
+    let b = parse_args(&args(&["--print-pass", "20", "strong"])).unwrap();
+    assert_eq!(b.print_pass.as_deref(), Some("20 strong"));
+}

@@ -12,7 +12,9 @@
 //! next run - the worst a broken file can cost is one slow scan.
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use super::Entry;
 
 /// Cache schema version. A file stamped with any other version is a miss,
 /// so a format change never serves incompatible entries.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// One `.desktop` file as the fingerprint sees it: its name, its mtime as
 /// `(secs, nanos)` since the UNIX epoch (`None` when it cannot be stat'ed)
@@ -50,6 +52,8 @@ pub(super) struct DirStamp {
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 struct Cache {
     version: u32,
+    #[serde(default)]
+    locale: Option<String>,
     fingerprint: Vec<DirStamp>,
     entries: Vec<Entry>,
 }
@@ -77,14 +81,17 @@ fn desktop_stamps(dir: &Path) -> Vec<FileStamp> {
     };
     let mut stamps: Vec<FileStamp> = reader
         .filter_map(|item| item.ok())
-        .filter(|item| item.path().extension().is_some_and(|ext| ext == "desktop"))
-        .map(|item| {
+        .filter_map(|item| {
+            let name = item.file_name();
+            if Path::new(&name).extension().is_none_or(|ext| ext != "desktop") {
+                return None;
+            }
             let (mtime, len) = stat(&item.path());
-            FileStamp {
-                name: item.file_name().to_string_lossy().into_owned(),
+            Some(FileStamp {
+                name: name.to_string_lossy().into_owned(),
                 mtime,
                 len,
-            }
+            })
         })
         .collect();
     stamps.sort_by(|a, b| a.name.cmp(&b.name));
@@ -112,27 +119,31 @@ fn stat(path: &Path) -> (Option<(u64, u32)>, u64) {
 /// fingerprint). Silent by design: a miss is an everyday event, not an
 /// error worth a message.
 pub(super) fn load(path: &Path, stamps: &[DirStamp]) -> Option<Vec<Entry>> {
-    let text = fs::read_to_string(path).ok()?;
-    let cache: Cache = serde_json::from_str(&text).ok()?;
-    (cache.version == VERSION && cache.fingerprint == stamps).then_some(cache.entries)
+    let bytes = fs::read(path).ok()?;
+    let cache: Cache = serde_json::from_slice(&bytes).ok()?;
+    let current_locale = super::locale();
+    (cache.version == VERSION && cache.locale == current_locale && cache.fingerprint == stamps)
+        .then_some(cache.entries)
 }
 
-/// Write the scan result best-effort: serialize, drop it on the sibling
-/// `<path>.tmp`, rename over `path` - the same atomic move the store uses.
-/// Errors are ignored, the cache only ever speeds things up, and the tmp
-/// file is removed when the rename fails. An empty first scan writes
-/// nothing, so a machine without applications stays cache-file-free.
+/// Write the scan result best-effort: serialize, drop it on a unique sibling
+/// `<path>.<pid>.<seq>.tmp`, rename over `path` - the same atomic move the store uses.
 pub(super) fn store(path: &Path, stamps: &[DirStamp], entries: &[Entry]) {
     if entries.is_empty() && !path.exists() {
         return;
     }
-    let cache = Cache {
+    #[derive(Serialize)]
+    struct CacheRef<'a> {
+        version: u32,
+        locale: Option<String>,
+        fingerprint: &'a [DirStamp],
+        entries: &'a [Entry],
+    }
+    let cache = CacheRef {
         version: VERSION,
-        fingerprint: stamps.to_vec(),
-        entries: entries.to_vec(),
-    };
-    let Ok(json) = serde_json::to_string(&cache) else {
-        return;
+        locale: super::locale(),
+        fingerprint: stamps,
+        entries,
     };
     if let Some(parent) = path
         .parent()
@@ -140,10 +151,19 @@ pub(super) fn store(path: &Path, stamps: &[DirStamp], entries: &[Entry]) {
     {
         let _ = fs::create_dir_all(parent);
     }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(tmp);
-    if fs::write(&tmp, json.as_bytes()).is_err() {
+    let write_res = (|| -> std::io::Result<()> {
+        let file = fs::File::create(&tmp)?;
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, &cache).map_err(std::io::Error::other)?;
+        writer.flush()
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
         return;
     }
     if fs::rename(&tmp, path).is_err() {

@@ -43,8 +43,12 @@ pub fn translate_key(
         return None;
     }
 
+    // Resolve chorded Latin scalar (with control-char UTF-8 fallback for
+    // non-Latin XKB layouts such as Cyrillic/Greek).
+    let chord_ch = chord_char_from_keysym(keysym).or_else(|| chord_char_from_utf8(utf8, mods));
+
     // Clipboard paste chords (`Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`).
-    let is_paste = (mods.ctrl && !mods.alt && !mods.super_key && matches!(keysym, k::v | k::V))
+    let is_paste = (mods.ctrl && !mods.alt && !mods.super_key && chord_ch == Some('v'))
         || (mods.shift && !mods.ctrl && !mods.alt && !mods.super_key && keysym == k::Insert);
     if is_paste {
         return if matches!(kind, KeyKind::Press) {
@@ -58,8 +62,9 @@ pub fn translate_key(
     let code = if let Some(sc) = special {
         sc
     } else if mods.ctrl || mods.alt || mods.super_key {
-        // Chorded shortcuts use base Latin/digit keysym (never raw control utf8).
-        KeyCode::Char(chord_char_from_keysym(keysym)?)
+        // Chorded shortcuts use base Latin/digit keysym (or ASCII control fallback
+        // on non-Latin XKB groups) without leaking raw control bytes as text.
+        KeyCode::Char(chord_ch?)
     } else if let Some(ch) = printable_utf8_char(utf8) {
         KeyCode::Char(ch)
     } else {
@@ -104,6 +109,28 @@ fn printable_utf8_char(utf8: Option<&str>) -> Option<char> {
         return None;
     }
     Some(ch)
+}
+
+/// Decode a Latin chord character from xkb UTF-8 when the active layout is
+/// non-Latin (e.g. Cyrillic `Ctrl+W` emits keysym `Cyrillic_tse` + utf8 `\x17`).
+fn chord_char_from_utf8(utf8: Option<&str>, mods: KeyMods) -> Option<char> {
+    if !(mods.ctrl || mods.alt || mods.super_key) {
+        return None;
+    }
+    let s = utf8?;
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let b = ch as u32;
+    if mods.ctrl && (0x01..=0x1a).contains(&b) {
+        return char::from_u32((b - 1) + b'a' as u32);
+    }
+    if (0x20..=0x7e).contains(&b) {
+        return Some(ch.to_ascii_lowercase());
+    }
+    None
 }
 
 /// Extract a lowercase ASCII/Latin scalar from an XKB keysym for chord combos
@@ -266,6 +293,19 @@ mod tests {
         );
         assert_eq!(
             translate_key(k::Insert, None, KeyMods::SHIFT, KeyKind::Press),
+            Some(KeyboardAction::Paste)
+        );
+        // Non-Latin layout Ctrl+W (e.g. Cyrillic keysym 0x06c3 + control utf8 "\x17")
+        // and Ctrl+V (utf8 "\x16") still resolve cleanly.
+        assert_eq!(
+            translate_key(0x06c3, Some("\x17"), KeyMods::CONTROL, KeyKind::Press),
+            Some(KeyboardAction::Key(key_press(
+                KeyCode::Char('w'),
+                KeyMods::CONTROL
+            )))
+        );
+        assert_eq!(
+            translate_key(0x06cd, Some("\x16"), KeyMods::CONTROL, KeyKind::Press),
             Some(KeyboardAction::Paste)
         );
     }

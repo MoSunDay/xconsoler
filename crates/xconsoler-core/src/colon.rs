@@ -58,8 +58,9 @@ pub fn parse(line: &str) -> Result<Option<AliasOp>, String> {
     match tokens[0].to_lowercase().as_str() {
         "add" => parse_add(&tokens[1..]),
         "del" => parse_del(&tokens[1..]),
-        // `arg` with no arguments must not slice past the line end.
-        "arg" | "shortcut" => parse_set_shortcut(line.get(1 + tokens[0].len()..).unwrap_or("")),
+        // `arg` with no arguments (or followed by multi-byte UTF-8 whitespace
+        // such as U+3000) must slice strictly at `tokens[0].len()`.
+        "arg" | "shortcut" => parse_set_shortcut(line.get(tokens[0].len()..).unwrap_or("")),
         "unarg" | "unshortcut" => parse_del_shortcut(&tokens[1..]),
         "import-chrome" => parse_import_chrome(&tokens[1..]),
         _ => Ok(None), // "help" and anything unknown: caller shows help

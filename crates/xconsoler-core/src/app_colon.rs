@@ -25,15 +25,60 @@ pub fn submit_colon(app: &mut App, path: &Path) {
         }
         Ok(Some(AliasOp::Add(mut def))) => {
             // `:add t <cmd>` (no `//`) configures one command for both
-            // platforms, the colon command's long-standing behavior; a
-            // `//`-separated pair keeps its own macos command. (`/settings`
-            // never mirrors: its wizard stores one platform only.)
-            if def.macos.is_none() {
+            // platforms, the colon command's long-standing behavior; an
+            // explicit `//`-separated pair (including `// -`) keeps its own
+            // macos command. (`/settings` never mirrors: its wizard stores one
+            // platform only.)
+            let explicit_split = line.split_whitespace().any(|t| t == "//");
+            if !explicit_split && def.macos.is_none() {
                 def.macos = def.linux.clone();
             }
+            if let Some(other) = alias::resolve(&app.store.aliases, &def.name) {
+                if !other.name.eq_ignore_ascii_case(&def.name) {
+                    app.status = Some((
+                        false,
+                        format!("name already in use as trigger by {}: {}", other.name, def.name),
+                    ));
+                    return;
+                }
+            }
+            let mut deduped_triggers: Vec<String> = Vec::with_capacity(def.triggers.len());
+            for trig in &def.triggers {
+                if trig.eq_ignore_ascii_case(&def.name) {
+                    app.status = Some((
+                        false,
+                        format!("trigger duplicates alias name: {trig}"),
+                    ));
+                    return;
+                }
+                if let Some(other) = alias::resolve(&app.store.aliases, trig) {
+                    if !other.name.eq_ignore_ascii_case(&def.name) {
+                        app.status = Some((
+                            false,
+                            format!("trigger already in use by {}: {trig}", other.name),
+                        ));
+                        return;
+                    }
+                }
+                if !deduped_triggers
+                    .iter()
+                    .any(|seen| seen.eq_ignore_ascii_case(trig))
+                {
+                    deduped_triggers.push(trig.clone());
+                }
+            }
+            def.triggers = deduped_triggers;
             let label = alias::label(&def);
-            match app.store.aliases.iter().position(|d| d.name == def.name) {
-                Some(i) => app.store.aliases[i] = def,
+            match app
+                .store
+                .aliases
+                .iter()
+                .position(|d| d.name.eq_ignore_ascii_case(&def.name))
+            {
+                Some(i) => {
+                    def.shortcuts = app.store.aliases[i].shortcuts.clone();
+                    app.store.aliases[i] = def;
+                }
                 None => app.store.aliases.push(def),
             }
             rebuild_aliases(app);
@@ -41,7 +86,12 @@ pub fn submit_colon(app: &mut App, path: &Path) {
             save_store(app, path, format!("alias added: {label}"));
         }
         Ok(Some(AliasOp::Remove(name))) => {
-            match app.store.aliases.iter().position(|d| d.name == name) {
+            match app
+                .store
+                .aliases
+                .iter()
+                .position(|d| d.name.eq_ignore_ascii_case(&name))
+            {
                 Some(i) => {
                     app.store.aliases.remove(i);
                     rebuild_aliases(app);

@@ -51,6 +51,7 @@ pub fn new_duplex_gate(
 }
 
 pub fn reset_duplex_barge(gate: &mut DuplexGate, signals: &OcSignals) {
+    gate.pending.clear();
     gate.barge_in_acc_ms = 0;
     gate.barge_in_buf.clear();
     signals::set_tts_ducked(signals, false);
@@ -84,13 +85,14 @@ pub fn ingest_pcm_through_duplex(
         return;
     }
 
-    gate.pending.extend_from_slice(pcm);
     let fbytes = gate.frame_bytes;
+    let mut pending = std::mem::take(&mut gate.pending);
+    pending.extend_from_slice(pcm);
     let mut consumed = 0usize;
-    while gate.pending.len().saturating_sub(consumed) >= fbytes {
-        let frame = gate.pending[consumed..consumed + fbytes].to_vec();
+    while pending.len().saturating_sub(consumed) >= fbytes {
+        let frame = &pending[consumed..consumed + fbytes];
         consumed += fbytes;
-        let out = aec::process_frame(&mut gate.aec, &frame, echo_ref);
+        let out = aec::process_frame(&mut gate.aec, frame, echo_ref);
 
         if !out.far_end_active {
             gate.barge_in_acc_ms = 0;
@@ -109,7 +111,7 @@ pub fn ingest_pcm_through_duplex(
             }
             signals::set_tts_ducked(signals, false);
             feed_vad_and_emit(
-                &frame,
+                frame,
                 vad,
                 live,
                 voice,
@@ -122,6 +124,18 @@ pub fn ingest_pcm_through_duplex(
         }
 
         if !gate.barge_in_enabled {
+            // Flush/reset any in-progress VAD speech before dropping frames
+            // while non-barge-in TTS is active so VAD never stays stuck speaking.
+            if vad::is_speaking(vad) || *was_speaking {
+                if let Some(utt) = vad::flush(vad, true) {
+                    dispatch_utterance(signals, event_tx, utterance_tx, utt);
+                } else {
+                    vad::discard(vad);
+                }
+                live_preview::set_speaking(live, false);
+                *was_speaking = false;
+                let _ = event_tx.send(OcEvent::Speaking(false));
+            }
             continue;
         }
 
@@ -174,8 +188,9 @@ pub fn ingest_pcm_through_duplex(
         }
     }
     if consumed > 0 {
-        gate.pending.drain(..consumed);
+        pending.drain(..consumed);
     }
+    gate.pending = pending;
 }
 
 #[allow(clippy::too_many_arguments)]

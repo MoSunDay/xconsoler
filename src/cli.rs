@@ -215,13 +215,24 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
             "--print-rows" => cli.print_rows = true,
             "--print-app" => cli.print_app = Some(next_value(args, &mut i, "--print-app")?),
             "--print-pass" => {
-                let spec = match args.get(i + 1) {
+                let mut spec = match args.get(i + 1) {
                     Some(spec) if !spec.starts_with("--") => {
                         i += 1;
                         spec.clone()
                     }
                     _ => String::new(),
                 };
+                if !spec.is_empty() {
+                    if let Some(second) = args.get(i + 1) {
+                        let first_is_num = spec.parse::<u128>().is_ok();
+                        let second_is_num = second.parse::<u128>().is_ok();
+                        if !second.starts_with("--") && first_is_num != second_is_num {
+                            i += 1;
+                            spec.push(' ');
+                            spec.push_str(second);
+                        }
+                    }
+                }
                 cli.print_pass = Some(spec);
             }
             "--shell" => {

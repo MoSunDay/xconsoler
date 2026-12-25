@@ -72,7 +72,9 @@ pub fn run_tui(cli: &Cli) -> ! {
 }
 
 pub(crate) fn settings_page_owns(app: &App, key: &KeyPress) -> bool {
-    matches!(&app.mode, Mode::Settings(_)) && !keyspec::matches(&app.wake, key)
+    matches!(app.visibility, xconsoler_core::state::Visibility::Shown)
+        && matches!(&app.mode, Mode::Settings(_))
+        && !keyspec::matches(&app.wake, key)
 }
 
 fn run_loop(
@@ -119,8 +121,14 @@ fn run_loop(
         pane,
     };
     let passthrough = fit.pane.as_deref().and_then(fit_tmux::allow_passthrough);
-    let mut baseline = crossterm::terminal::size()?.1;
+    let baseline = crossterm::terminal::size()?.1;
+    let mut cleanup = TerminalFitGuard {
+        fit,
+        baseline,
+        passthrough,
+    };
     let mut pending: Option<Asked> = None;
+    let mut last_sent_want: Option<u16> = None;
     let mut dirty = true;
 
     loop {
@@ -135,8 +143,12 @@ fn run_loop(
                 }
             }
         }
-        if dirty || pending.is_some_and(|p| p.tries < fit::MAX_ASKS) {
-            fit_window(&fit, &mut pending, &app, Instant::now())?;
+        if (dirty || pending.is_some_and(|p| p.tries < fit::MAX_ASKS))
+            && fit_window(&cleanup.fit, &mut pending, &app, Instant::now())?
+        {
+            if let Some(asked) = pending {
+                last_sent_want = Some(asked.want);
+            }
         }
         if dirty {
             terminal.draw(|f| render::draw(f, &app))?;
@@ -145,26 +157,43 @@ fn run_loop(
         if event::poll(POLL_TIMEOUT)? {
             match event::read()? {
                 Event::Resize(_, rows) => {
-                    if rows != fit::desired_rows(&app) {
-                        baseline = rows;
-                    }
-                    fit_adopt(&mut pending);
+                    apply_resize_event(rows, &app, &mut cleanup.baseline, &mut pending, last_sent_want);
                     dirty = true;
                 }
                 Event::Key(key) => {
                     let mut events = guard.feed(key);
-                    events.extend(resolve_held(&mut guard)?);
+                    let (held_keys, deferred_resize) = resolve_held(&mut guard)?;
+                    events.extend(held_keys);
+                    if let Some(rows) = deferred_resize {
+                        apply_resize_event(
+                            rows,
+                            &app,
+                            &mut cleanup.baseline,
+                            &mut pending,
+                            last_sent_want,
+                        );
+                        dirty = true;
+                        if app.quit {
+                            break;
+                        }
+                    }
                     for raw_key in events {
                         let Some(key) = tui_input::from_crossterm_key(raw_key) else {
                             continue;
                         };
                         if settings_page_owns(&app, &key) {
                             app::apply_settings(&mut app, key, path);
+                            dirty = true;
                         } else {
                             let act = action::on_key(&app, key);
-                            app::apply_with_hooks(&mut app, act, pf, path, &hooks, None);
+                            if !matches!(act, action::Action::Nop) {
+                                app::apply_with_hooks(&mut app, act, pf, path, &hooks, None);
+                                dirty = true;
+                            }
                         }
-                        dirty = true;
+                        if app.quit {
+                            break;
+                        }
                     }
                 }
                 _ => {}
@@ -174,11 +203,41 @@ fn run_loop(
             break;
         }
     }
-    fit_restore(&fit, baseline);
-    if let Some(pane) = fit.pane.as_deref() {
-        fit_tmux::restore_passthrough(pane, passthrough.as_deref());
-    }
+    drop(cleanup);
     Ok(())
+}
+
+struct TerminalFitGuard {
+    fit: Fit,
+    baseline: u16,
+    passthrough: Option<String>,
+}
+
+impl Drop for TerminalFitGuard {
+    fn drop(&mut self) {
+        fit_restore(&self.fit, self.baseline);
+        if let Some(pane) = self.fit.pane.as_deref() {
+            fit_tmux::restore_passthrough(pane, self.passthrough.as_deref());
+        }
+    }
+}
+
+fn apply_resize_event(
+    rows: u16,
+    app: &App,
+    baseline: &mut u16,
+    pending: &mut Option<Asked>,
+    last_sent_want: Option<u16>,
+) {
+    let want_now = fit::desired_rows(app);
+    // Distinguish user-driven resizes from our own in-flight resize requests so
+    // an older async resize arriving after a keystroke never corrupts `baseline`.
+    if rows != want_now && Some(rows) != last_sent_want {
+        *baseline = rows;
+    }
+    if rows == want_now {
+        fit_adopt(pending);
+    }
 }
 
 struct Fit {
@@ -195,9 +254,9 @@ struct Asked {
     seen: Instant,
 }
 
-fn fit_window(fit: &Fit, pending: &mut Option<Asked>, app: &App, now: Instant) -> Result<()> {
+fn fit_window(fit: &Fit, pending: &mut Option<Asked>, app: &App, now: Instant) -> Result<bool> {
     if !fit.on {
-        return Ok(());
+        return Ok(false);
     }
     let want = fit::desired_rows(app);
     let opening = pending.is_none();
@@ -214,16 +273,16 @@ fn fit_window(fit: &Fit, pending: &mut Option<Asked>, app: &App, now: Instant) -
         || !fit::may_ask(asked.tries, now.duration_since(asked.at))
     {
         *pending = Some(asked);
-        return Ok(());
+        return Ok(false);
     }
     let (cols, rows) = crossterm::terminal::size()?;
     if cols == 0 {
-        return Ok(());
+        return Ok(false);
     }
     if rows == want {
         asked.tries = fit::MAX_ASKS;
         *pending = Some(asked);
-        return Ok(());
+        return Ok(false);
     }
     let escape = match &fit.pane {
         Some(pane) => match fit_tmux::outer_request(pane, want) {
@@ -231,7 +290,7 @@ fn fit_window(fit: &Fit, pending: &mut Option<Asked>, app: &App, now: Instant) -
             None => {
                 asked.tries = fit::MAX_ASKS;
                 *pending = Some(asked);
-                return Ok(());
+                return Ok(false);
             }
         },
         None => fit::resize_escape(want, cols),
@@ -243,12 +302,15 @@ fn fit_window(fit: &Fit, pending: &mut Option<Asked>, app: &App, now: Instant) -
         let argv = fit::wm_resize_argv(want, cols);
         let _ = std::process::Command::new(&argv[0])
             .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
     asked.tries += 1;
     asked.at = now;
     *pending = Some(asked);
-    Ok(())
+    Ok(true)
 }
 
 fn fit_restore(fit: &Fit, baseline: u16) {
@@ -275,6 +337,9 @@ fn fit_restore(fit: &Fit, baseline: u16) {
         let argv = fit::wm_resize_argv(baseline, cols);
         let _ = std::process::Command::new(&argv[0])
             .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
     }
 }
@@ -310,20 +375,24 @@ fn fit_adopt(pending: &mut Option<Asked>) {
     }
 }
 
-fn resolve_held(guard: &mut EscGuard) -> Result<Vec<KeyEvent>> {
+fn resolve_held(guard: &mut EscGuard) -> Result<(Vec<KeyEvent>, Option<u16>)> {
     let mut out = Vec::new();
+    let mut deferred_resize = None;
     while guard.is_holding() {
         if event::poll(Duration::from_millis(escguard::HOLD_MS))? {
-            if let Event::Key(key) = event::read()? {
-                out.extend(guard.feed(key));
-            } else {
-                out.extend(guard.flush());
+            match event::read()? {
+                Event::Key(key) => out.extend(guard.feed(key)),
+                Event::Resize(_, rows) => {
+                    deferred_resize = Some(rows);
+                    out.extend(guard.flush());
+                }
+                _ => out.extend(guard.flush()),
             }
         } else {
             out.extend(guard.flush());
         }
     }
-    Ok(out)
+    Ok((out, deferred_resize))
 }
 
 #[cfg(test)]

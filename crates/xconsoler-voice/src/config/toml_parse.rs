@@ -80,6 +80,7 @@ impl Table {
 pub fn parse(input: &str) -> Result<Table, String> {
     let mut root = Table::new();
     let mut current: Vec<String> = Vec::new();
+    let mut in_ignored_section = false;
     for (idx, raw) in input.lines().enumerate() {
         let owned: Vec<char> = raw.chars().collect();
         let line = Line {
@@ -92,14 +93,20 @@ pub fn parse(input: &str) -> Result<Table, String> {
         }
         if line.chars[i] == '[' {
             if line.chars.get(i + 1) == Some(&'[') {
-                // Skip unsupported array-of-tables headers gracefully.
+                // Enter an ignored section until the next `[table]` header so
+                // keys inside `[[array_of_tables]]` cannot corrupt prior tables.
+                in_ignored_section = true;
                 continue;
             }
             let (path, next) = parse_header(&line, i)?;
             expect_line_end(&line, next)?;
             open_table(&mut root, &path)?;
             current = path;
+            in_ignored_section = false;
         } else {
+            if in_ignored_section {
+                continue;
+            }
             let (keys, next) = parse_key_path(&line, i)?;
             let mut j = skip_ws(&line, next);
             if at_end(&line, j) || line.chars[j] != '=' {
@@ -227,5 +234,32 @@ fn child_table_mut<'t>(parent: &'t mut Table, key: &str) -> Result<&'t mut Table
     match parent.get_mut(key) {
         Some(Value::Table(t)) => Ok(t),
         _ => Err(format!("cannot open table '{key}': holds scalar")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_of_tables_keys_do_not_corrupt_previous_section() {
+        let doc = r#"
+[asr]
+model = "qwen"
+
+[[ignored_items]]
+model = "corrupted"
+extra = "nope"
+
+[tts]
+voice = "zh"
+"#;
+        let tbl = parse(doc).expect("parse toml");
+        assert_eq!(tbl.get_table("asr").and_then(|t| t.get_str("model")), Some("qwen"));
+        assert_eq!(tbl.get_table("asr").and_then(|t| t.get_str("extra")), None);
+        assert_eq!(tbl.get_table("tts").and_then(|t| t.get_str("voice")), Some("zh"));
+        assert!(parse("timeout = 1e999\n").is_err());
+        assert!(parse("timeout = +inf\n").is_err());
+        assert!(parse("timeout = -nan\n").is_err());
     }
 }

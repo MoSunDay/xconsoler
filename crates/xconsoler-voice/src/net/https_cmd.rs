@@ -129,7 +129,7 @@ pub(super) fn build_curl_config(
 
 const MAX_HEADER_BYTES: usize = 256 * 1024;
 
-pub(super) fn parse_curl_headers(raw: &[u8]) -> Result<Option<(u16, usize)>, String> {
+pub(super) fn parse_curl_headers(raw: &[u8]) -> Result<Option<(u16, String, usize)>, String> {
     let mut offset = 0;
     loop {
         let Some(rel_end) = find_subslice(&raw[offset..], b"\r\n\r\n") else {
@@ -139,17 +139,26 @@ pub(super) fn parse_curl_headers(raw: &[u8]) -> Result<Option<(u16, usize)>, Str
             return Ok(None);
         };
         let head = String::from_utf8_lossy(&raw[offset..offset + rel_end]);
-        let status_line = head.split("\r\n").next().ok_or("empty response")?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().ok_or("empty response")?;
         let status = status_line
             .split_ascii_whitespace()
             .nth(1)
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or_else(|| format!("bad status line {status_line:?}"))?;
+        let mut content_type = String::new();
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-type") {
+                    content_type = val.trim().to_string();
+                }
+            }
+        }
         offset += rel_end + 4;
         if (100..200).contains(&status) {
             continue;
         }
-        return Ok(Some((status, offset)));
+        return Ok(Some((status, content_type, offset)));
     }
 }
 

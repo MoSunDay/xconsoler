@@ -27,7 +27,7 @@ Store is `store.json` (schema v6, seeds `br` / `cd` / `app` / `pw`).
 - `crates/xconsoler-cui/` — zero-system-widget self-drawn pure-CUI scene engine:
   `theme.rs` (`kanagawa_wave`, `glass_dark`, `glass_light`), declarative
   `scene.rs` / `layout.rs` (`CuiScene`, `DrawOp`, `HitZone`), pure-Rust
-  `fontdb + ab_glyph` font stack (`font_discover.rs` covering Linux + macOS
+  `ttc_parse + ab_glyph` font stack (zero `fontdb`, `font_discover.rs` covering Linux + macOS
   `SFMono`/`Menlo`/`PingFang`, `font.rs`), premultiplied `Argb8888` SDF
   software rasterizer (`raster.rs`, HiDPI 1x..4x), shared pure interaction
   controller (`interaction.rs`, `pointer_interaction.rs`), and views
@@ -70,3 +70,4 @@ Store is `store.json` (schema v6, seeds `br` / `cd` / `app` / `pw`).
 - `features/app-scan-perf.md` — single-pass desktop scan, `Entry.keys`, pinyin table, `app-scan.json` cache
 - `features/auto-dismiss.md` — post-run dismissal in every mode: success records history, `Started` quits without record, failure stays open
 - `features/cui-native-renderer.md` — workspace split (`xconsoler-{core,cui,wayland}`), zero-system-widget pure-CUI software rasterizer, native Wayland Overlay + `zwp_text_input_v3` + `xdg-activation-v1`, and `PlatformHooks` embedding contract (2026-12-20)
+- `features/bugs-and-20x-perf.md` — Rounds 1–4 full-stack bug elimination across all 6 crates (45 R4 bugs fixed, `fontdb` removed, `xconsoler-voice` 0 external deps) and 20×–2,495× Release perf engineering (`perf_suite` Origin vs R1–R4, AVX2 AEC `0.46 us` = 116.35×, SSE2 CUI Siri `133–145 us` = 27–29×, AVX2/SSE2 Desktop blitter, 637 tests, 0 clippy warnings, 2026-12-25)

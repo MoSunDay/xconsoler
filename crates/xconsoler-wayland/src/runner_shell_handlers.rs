@@ -130,6 +130,9 @@ impl LayerShellHandler for WaylandState {
             configure.new_size.1,
             &mut self.surface_hooks,
         );
+        if resized {
+            surface::sync_blur(&mut self.popup, &self.compositor, qh);
+        }
         if first_cfg || resized {
             clear_frame_pending(self);
             self.dirty = true;
@@ -145,7 +148,7 @@ impl WindowHandler for WaylandState {
     fn configure(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &XdgWindow,
         configure: WindowConfigure,
         _: u32,
@@ -154,6 +157,9 @@ impl WindowHandler for WaylandState {
         let h = configure.new_size.1.map(|v| v.get()).unwrap_or(0);
         let first_cfg = !self.popup.configured;
         let resized = surface::apply_configure(&mut self.popup, w, h, &mut self.surface_hooks);
+        if resized {
+            surface::sync_blur(&mut self.popup, &self.compositor, qh);
+        }
         if first_cfg || resized {
             clear_frame_pending(self);
             self.dirty = true;
@@ -191,14 +197,16 @@ impl Dispatch<XdgActivationV1, ()> for WaylandState {
 impl Dispatch<XdgActivationTokenV1, ()> for WaylandState {
     fn event(
         state: &mut Self,
-        _: &XdgActivationTokenV1,
+        proxy: &XdgActivationTokenV1,
         event: xdg_activation_token_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let xdg_activation_token_v1::Event::Done { token } = event {
-            complete_pending_activation(state, Some(token));
+            if state.activation.pending.as_ref() == Some(proxy) {
+                complete_pending_activation(state, Some(token));
+            }
         }
     }
 }
@@ -224,19 +232,41 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.ime_driver.text_input.as_ref() != Some(proxy) {
+            return;
+        }
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
-                wl_ime::on_enter(&mut state.ime_driver, proxy, state.scene.caret_rect);
+            zwp_text_input_v3::Event::Enter { surface } => {
+                if surface == state.popup.surface {
+                    state.ime_committed_on_leave = false;
+                    let caret = state
+                        .popup
+                        .slot_scenes
+                        .get(state.popup.attached)
+                        .and_then(Option::as_ref)
+                        .unwrap_or(&state.scene)
+                        .caret_rect;
+                    wl_ime::on_enter(&mut state.ime_driver, proxy, caret);
+                }
             }
-            zwp_text_input_v3::Event::Leave { .. } => {
+            zwp_text_input_v3::Event::Leave { surface } => {
+                if surface != state.popup.surface {
+                    return;
+                }
                 let (next_ime, committed) =
                     wl_ime::on_leave(&mut state.ime_driver, proxy, &state.view.ime);
                 state.view.ime = next_ime;
                 if let Some(text) = committed {
+                    state.ime_committed_on_leave = true;
                     let _ = core_app::apply_ime(
                         &mut state.app,
                         &ImeState::default(),
                         &ImeEvent::Commit(text),
+                    );
+                    xconsoler_cui::views::sync_scroll_offset(
+                        &state.app,
+                        &mut state.view,
+                        &state.theme,
                     );
                     state.dirty = true;
                 }
@@ -253,8 +283,11 @@ impl Dispatch<ZwpTextInputV3, ()> for WaylandState {
                 before_length,
                 after_length,
             } => wl_ime::stage_delete_surrounding(&mut state.ime_driver, before_length, after_length),
-            zwp_text_input_v3::Event::Done { .. } => {
-                let batch = wl_ime::finish_done(&mut state.ime_driver);
+            zwp_text_input_v3::Event::Done { serial } => {
+                let Some(batch) = wl_ime::finish_done_with_serial(&mut state.ime_driver, serial)
+                else {
+                    return;
+                };
                 if let Some((before, after)) = batch.delete_surrounding {
                     apply_delete_surrounding_to_app(state, before, after);
                 }
@@ -273,6 +306,9 @@ fn apply_delete_surrounding_to_app(st: &mut WaylandState, before: u32, after: u3
             let (s, c) = wl_ime::apply_delete_surrounding(&st.app.input, st.app.caret, before, after);
             st.app.input = s;
             st.app.caret = c;
+            st.app.cursor = 0;
+            st.app.status = None;
+            st.view.scroll_offset = 0;
             st.dirty = true;
         }
         Mode::Settings(s) => {

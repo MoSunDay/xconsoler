@@ -27,8 +27,8 @@ use xkeysym::key;
 use xconsoler_cui::voice::{hit_test_voice_chip, VoiceChipAction};
 
 use crate::voice_overlay_state::{
-    handle_voice_chip_action, present_voice_frame, request_voice_quit, update_pointer_hover,
-    VoiceWaylandState,
+    handle_voice_chip_action, min_voice_frame_interval, present_voice_frame, request_voice_quit,
+    tick_voice_runtime, update_pointer_hover, VoiceWaylandState,
 };
 
 impl CompositorHandler for VoiceWaylandState {
@@ -43,6 +43,7 @@ impl CompositorHandler for VoiceWaylandState {
             let s = (new_factor.max(1) as u32).min(4);
             if s != self.scale {
                 self.scale = s;
+                self.frame_pending = false;
                 if let Some(cb) = self.surface_hooks.on_resized.as_mut() {
                     cb(&self.surface, self.logical_size, self.scale);
                 }
@@ -68,7 +69,11 @@ impl CompositorHandler for VoiceWaylandState {
     ) {
         if *surface == self.surface {
             self.frame_cb_armed = false;
-            present_voice_frame(self);
+            self.frame_pending = false;
+            tick_voice_runtime(self);
+            if !self.quit && self.last_frame_at.elapsed() >= min_voice_frame_interval(self) {
+                present_voice_frame(self);
+            }
         }
     }
 
@@ -139,6 +144,25 @@ impl SeatHandler for VoiceWaylandState {
         seat: wl_seat::WlSeat,
         cap: Capability,
     ) {
+        let should_adopt = match self.seat.as_ref() {
+            None => matches!(
+                cap,
+                Capability::Keyboard | Capability::Pointer | Capability::Touch
+            ),
+            Some(cur) if *cur != seat => {
+                cap == Capability::Keyboard && self.keyboard.is_none()
+            }
+            _ => false,
+        };
+        if should_adopt {
+            if self.seat.is_some() {
+                release_voice_seat(self);
+            }
+            self.seat = Some(seat.clone());
+        }
+        if self.seat.as_ref() != Some(&seat) {
+            return;
+        }
         match cap {
             Capability::Keyboard if self.keyboard.is_none() => {
                 self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
@@ -156,29 +180,46 @@ impl SeatHandler for VoiceWaylandState {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: wl_seat::WlSeat,
+        seat: wl_seat::WlSeat,
         cap: Capability,
     ) {
+        if self.seat.as_ref() != Some(&seat) {
+            return;
+        }
         match cap {
             Capability::Keyboard => {
                 if let Some(kb) = self.keyboard.take() {
                     kb.release();
                 }
+                self.modifiers = Modifiers::default();
             }
             Capability::Pointer => {
                 if let Some(p) = self.pointer.take() {
                     p.release();
                 }
+                self.hovered_action = VoiceChipAction::None;
             }
             Capability::Touch => {
                 if let Some(t) = self.touch.take() {
                     t.release();
                 }
+                self.active_touch = None;
+                self.hovered_action = VoiceChipAction::None;
             }
             _ => {}
         }
     }
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.seat.as_ref() == Some(&seat) {
+            release_voice_seat(self);
+            if let Some(next_seat) = self.seat_state.seats().find(|s| *s != seat) {
+                self.seat = Some(next_seat.clone());
+                self.keyboard = self.seat_state.get_keyboard(qh, &next_seat, None).ok();
+                self.pointer = self.seat_state.get_pointer(qh, &next_seat).ok();
+                self.touch = self.seat_state.get_touch(qh, &next_seat).ok();
+            }
+        }
+    }
 }
 
 impl KeyboardHandler for VoiceWaylandState {
@@ -211,7 +252,9 @@ impl KeyboardHandler for VoiceWaylandState {
         event: KeyEvent,
     ) {
         let sym = event.keysym.raw();
-        if self.modifiers.ctrl && (sym == key::k || sym == key::K) {
+        let ctrl_k = self.modifiers.ctrl
+            && (sym == key::k || sym == key::K || event.utf8.as_deref() == Some("\x0b"));
+        if ctrl_k {
             handle_voice_chip_action(self, VoiceChipAction::Exit);
         } else if sym == key::Escape {
             handle_voice_chip_action(self, VoiceChipAction::Cancel);
@@ -288,7 +331,7 @@ impl TouchHandler for VoiceWaylandState {
         id: i32,
         pos: (f64, f64),
     ) {
-        if surface == self.surface {
+        if surface == self.surface && self.active_touch.is_none() {
             let (x, y) = (pos.0 as f32, pos.1 as f32);
             self.active_touch = Some((id, x, y));
             update_pointer_hover(self, x, y);
@@ -303,8 +346,8 @@ impl TouchHandler for VoiceWaylandState {
         _: u32,
         id: i32,
     ) {
-        if let Some((tid, x, y)) = self.active_touch.take() {
-            if tid == id {
+        if self.active_touch.is_some_and(|(tid, ..)| tid == id) {
+            if let Some((_, x, y)) = self.active_touch.take() {
                 let action = self
                     .render_cache
                     .scene
@@ -339,6 +382,22 @@ impl TouchHandler for VoiceWaylandState {
         self.active_touch = None;
         self.hovered_action = VoiceChipAction::None;
     }
+}
+
+fn release_voice_seat(st: &mut VoiceWaylandState) {
+    if let Some(kb) = st.keyboard.take() {
+        kb.release();
+    }
+    if let Some(p) = st.pointer.take() {
+        p.release();
+    }
+    if let Some(t) = st.touch.take() {
+        t.release();
+    }
+    st.modifiers = Modifiers::default();
+    st.active_touch = None;
+    st.hovered_action = VoiceChipAction::None;
+    st.seat = None;
 }
 
 impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for VoiceWaylandState {

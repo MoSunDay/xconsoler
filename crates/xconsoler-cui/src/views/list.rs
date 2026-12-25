@@ -6,11 +6,11 @@ use xconsoler_core::matcher::Candidate;
 use xconsoler_core::state::{self, App};
 
 use crate::font::{self, CuiFontStack};
-use crate::layout::{scroll_window, BarMetrics};
+use crate::layout::BarMetrics;
 use crate::scene::{CuiScene, DrawOp, FontRole, HitZone, Rect};
 use crate::theme::{with_alpha, CuiTheme, Rgba};
 use crate::views::chrome::{center_text_y, paint_scrollbar, push_fill_rr, push_text};
-use crate::views::list_model::{collect_rows_with_candidates, matched_char_mask, RowView};
+use crate::views::list_model::{collect_visible_rows_with_candidates, matched_char_mask, RowView};
 use crate::views::CuiViewState;
 
 const GLYPH_COL_W: u32 = 22;
@@ -47,9 +47,14 @@ pub(crate) fn paint_list_with_candidates(
     if metrics.visible_rows == 0 {
         return;
     }
-    let (title, rows, selected_idx, query) = collect_rows_with_candidates(app, cands, theme);
-    let total = rows.len();
-    let start = scroll_window(total, metrics.visible_rows, selected_idx, view.scroll_offset);
+    let (title, total, start, vis_rows, selected_idx, query) =
+        collect_visible_rows_with_candidates(
+            app,
+            cands,
+            metrics.visible_rows,
+            view.scroll_offset,
+            theme,
+        );
     if let Some(hdr) = metrics.list_header_rect {
         let range = (total > metrics.visible_rows).then(|| {
             format!(
@@ -65,7 +70,8 @@ pub(crate) fn paint_list_with_candidates(
         paint_rows(
             scene,
             body,
-            &rows,
+            &vis_rows,
+            total,
             start,
             metrics.visible_rows,
             selected_idx,
@@ -117,7 +123,8 @@ fn paint_section_header(
 fn paint_rows(
     scene: &mut CuiScene,
     body: Rect,
-    rows: &[RowView],
+    vis_rows: &[(usize, RowView)],
+    total: usize,
     start: usize,
     visible: usize,
     selected_idx: usize,
@@ -127,21 +134,21 @@ fn paint_rows(
     theme: &CuiTheme,
 ) {
     let (p, t) = (theme.palette, theme.typo);
-    let has_scroll = rows.len() > visible;
+    let has_scroll = total > visible;
     let row_w = if has_scroll {
         body.w.saturating_sub(SCROLLBAR_W + 2)
     } else {
         body.w
     };
 
-    for (rel, (abs_idx, rv)) in rows.iter().enumerate().skip(start).take(visible).enumerate() {
+    for (rel, (abs_idx, rv)) in vis_rows.iter().enumerate() {
         let r = Rect {
             x: body.x,
             y: body.y + (rel as u32 * t.row_h) as i32,
             w: row_w,
             h: t.row_h,
         };
-        let is_selected = abs_idx == selected_idx;
+        let is_selected = *abs_idx == selected_idx;
         if is_selected {
             push_fill_rr(&mut scene.ops, r, 4.0, p.row_selected);
             scene.ops.push(DrawOp::VLine {
@@ -154,14 +161,14 @@ fn paint_rows(
         } else if view.hover == Some(rv.target) {
             push_fill_rr(&mut scene.ops, r, 4.0, p.row_hover);
         }
-        paint_row_columns(scene, r, rv, rel, is_selected, query, fonts, theme);
+        paint_row_columns(scene, r, rv, *abs_idx, is_selected, query, fonts, theme);
         scene.hits.push(HitZone {
             rect: r,
             target: rv.target,
         });
     }
     if has_scroll {
-        paint_scrollbar(scene, body, rows.len(), visible, start, SCROLLBAR_W, theme);
+        paint_scrollbar(scene, body, total, visible, start, SCROLLBAR_W, theme);
     }
 }
 
@@ -170,7 +177,7 @@ fn paint_row_columns(
     scene: &mut CuiScene,
     r: Rect,
     rv: &RowView,
-    rel_idx: usize,
+    abs_idx: usize,
     selected: bool,
     query: &str,
     fonts: &CuiFontStack,
@@ -186,8 +193,8 @@ fn paint_row_columns(
 
     let content_x = glyph_x + GLYPH_COL_W as i32;
     let right_limit = r.x + r.w as i32 - 8;
-    let content_right = if rel_idx < 9 && r.w > 180 {
-        paint_quick_badge(scene, right_limit, r, rel_idx + 1, selected, fonts, theme) - 10
+    let content_right = if abs_idx < 9 && r.w > 180 {
+        paint_quick_badge(scene, right_limit, r, abs_idx + 1, selected, fonts, theme) - 10
     } else {
         right_limit
     };

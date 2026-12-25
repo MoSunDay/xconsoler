@@ -37,7 +37,7 @@ pub struct BackdropSurface {
     _pool: RawPool,
     buffer: Option<wl_buffer::WlBuffer>,
     pub logical_size: (u32, u32),
-    last_cutout: Option<(i32, i32, i32, i32)>,
+    last_cutout: Option<(u32, u32, u32, u32, i32)>,
 }
 
 impl Drop for BackdropSurface {
@@ -188,12 +188,7 @@ where
     if bw == 0 || bh == 0 {
         return false;
     }
-    let key = (
-        bw as i32,
-        bh as i32,
-        popup_size.0 as i32,
-        ((popup_size.1 as i32) << 16) ^ margin_top,
-    );
+    let key = (bw, bh, popup_size.0, popup_size.1, margin_top);
     if backdrop.last_cutout == Some(key) {
         return false;
     }

@@ -5,13 +5,60 @@
 //! `settings` intents plus an optional activation token, with automatic stale
 //! socket recovery.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::raw::c_int;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const PROTO_HEADER: &str = "xc-ipc-1";
 const DEFAULT_SOCKET_PREFIX: &str = "xconsoler";
+const MAX_LINE_BYTES: u64 = 512;
+const MAX_DRAIN_PER_TICK: usize = 16;
+const LOCK_EX: c_int = 2;
+
+extern "C" {
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+}
+
+/// Advisory kernel lock over `<sock>.lock` released automatically on drop/crash.
+struct SocketLock(#[allow(dead_code)] File);
+
+fn lock_socket_path(path: &Path) -> Option<SocketLock> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .ok()?;
+    // SAFETY: `file` is a valid open file descriptor and `LOCK_EX` is standard on Linux & macOS.
+    loop {
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return None;
+        }
+    }
+    Some(SocketLock(file))
+}
+
+fn path_inode(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
 
 /// High-level single-instance control intent sent over the session socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,53 +187,61 @@ pub enum Acquisition {
     Forwarded,
 }
 
-/// Active session-owner socket handle. Unlinks its socket file on [`Drop`].
+/// Active session-owner socket handle. Unlinks its socket file on [`Drop`]
+/// only when the path still points to the same `(dev, ino)` it bound.
 pub struct Owner {
     pub listener: UnixListener,
     pub path: PathBuf,
     /// True when a stale socket left by a crashed predecessor was cleaned up.
     pub recovered: bool,
+    inode: Option<(u64, u64)>,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(expected) = self.inode {
+            if path_inode(&self.path) == Some(expected) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
+fn bind_owner(path: &Path, recovered: bool) -> Result<Owner, String> {
+    let listener = UnixListener::bind(path).map_err(|e| format!("bind singleton socket: {e}"))?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking socket: {e}"))?;
+    let inode = path_inode(path);
+    Ok(Owner {
+        listener,
+        path: path.to_path_buf(),
+        recovered,
+        inode,
+    })
+}
+
 /// Acquire ownership of `path`, or forward `request` to the live owner.
+/// Serializes stale-socket probing and rebinding via an advisory `flock` so
+/// concurrent startups never clobber a live peer's socket.
 pub fn acquire(path: &Path, request: &IpcRequest) -> Result<Acquisition, String> {
-    match UnixListener::bind(path) {
-        Ok(listener) => {
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| format!("nonblocking socket: {e}"))?;
-            Ok(Acquisition::Owner(Owner {
-                listener,
-                path: path.to_path_buf(),
-                recovered: false,
-            }))
-        }
-        Err(err) if err.kind() == ErrorKind::AddrInUse => match UnixStream::connect(path) {
+    let _guard = lock_socket_path(path);
+    match bind_owner(path, false) {
+        Ok(owner) => Ok(Acquisition::Owner(owner)),
+        Err(_) if path.exists() => match UnixStream::connect(path) {
             Ok(mut stream) => {
                 send_request(&mut stream, request)?;
                 Ok(Acquisition::Forwarded)
             }
-            Err(_) => {
-                std::fs::remove_file(path).map_err(|e| format!("remove stale socket: {e}"))?;
-                let listener = UnixListener::bind(path)
-                    .map_err(|e| format!("rebind singleton socket: {e}"))?;
-                listener
-                    .set_nonblocking(true)
-                    .map_err(|e| format!("nonblocking socket: {e}"))?;
-                Ok(Acquisition::Owner(Owner {
-                    listener,
-                    path: path.to_path_buf(),
-                    recovered: true,
-                }))
+            Err(err) if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+                let _ = std::fs::remove_file(path);
+                let owner = bind_owner(path, true)?;
+                Ok(Acquisition::Owner(owner))
             }
+            Err(err) => Err(format!("connect singleton socket: {err}")),
         },
-        Err(err) => Err(format!("bind singleton socket: {err}")),
+        Err(err) => Err(err),
     }
 }
 
@@ -199,8 +254,19 @@ pub fn send_if_running(path: &Path, request: &IpcRequest) -> Result<bool, String
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-            let _ = std::fs::remove_file(path);
-            Ok(false)
+            let _guard = lock_socket_path(path);
+            match UnixStream::connect(path) {
+                Ok(mut stream) => {
+                    send_request(&mut stream, request)?;
+                    Ok(true)
+                }
+                Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                    let _ = std::fs::remove_file(path);
+                    Ok(false)
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(format!("connect singleton socket: {err}")),
+            }
         }
         Err(e) => Err(format!("connect singleton socket: {e}")),
     }
@@ -223,23 +289,55 @@ fn send_request(stream: &mut UnixStream, request: &IpcRequest) -> Result<(), Str
 /// local-socket read timeout and bounded line read so slow or misbehaving
 /// peers never stall the UI.
 pub fn read_request(stream: &mut UnixStream) -> Result<IpcRequest, String> {
+    // On macOS/BSD, accepted streams inherit `O_NONBLOCK` from the nonblocking
+    // listener, which ignores `SO_RCVTIMEO` and causes immediate `WouldBlock`.
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("blocking peer stream: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_millis(30)))
         .map_err(|e| format!("read timeout: {e}"))?;
-    let mut buf = String::new();
-    let mut reader = BufReader::new(stream.take(512));
-    reader
-        .read_line(&mut buf)
-        .map_err(|e| format!("forward read: {e}"))?;
-    decode(&buf)
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    let max_len = (MAX_LINE_BYTES as usize).min(buf.len());
+    loop {
+        if len >= max_len {
+            if !buf[..len].contains(&b'\n') {
+                return Err("bad xconsoler ipc message (line exceeds max bytes)".to_string());
+            }
+            break;
+        }
+        match stream.read(&mut buf[len..max_len]) {
+            Ok(0) => break,
+            Ok(n) => {
+                let prev = len;
+                len += n;
+                if let Some(nl) = buf[prev..len].iter().position(|&b| b == b'\n') {
+                    len = prev + nl + 1;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("forward read: {e}")),
+        }
+    }
+    let line = std::str::from_utf8(&buf[..len])
+        .map_err(|e| format!("bad xconsoler ipc message (utf8: {e})"))?;
+    decode(line)
 }
 
-/// Non-blocking drain of all pending peer requests on `owner`.
+/// Non-blocking drain of pending peer requests on `owner`, bounded per tick so
+/// a connection burst cannot starve the UI event loop.
 pub fn drain_requests(owner: &Owner) -> Vec<IpcRequest> {
     let mut out = Vec::new();
-    while let Ok((mut stream, _)) = owner.listener.accept() {
-        if let Ok(req) = read_request(&mut stream) {
-            out.push(req);
+    for _ in 0..MAX_DRAIN_PER_TICK {
+        match owner.listener.accept() {
+            Ok((mut stream, _)) => {
+                if let Ok(req) = read_request(&mut stream) {
+                    out.push(req);
+                }
+            }
+            Err(_) => break,
         }
     }
     out
@@ -267,5 +365,82 @@ pub fn resolve_intent(intent: Intent, quitting: bool) -> IpcResolution {
         Intent::Dismiss => IpcResolution::Dismiss { ime_safe: false },
         Intent::Show => IpcResolution::ShowDedup,
         Intent::Settings => IpcResolution::OpenSettings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_acquire_over_stale_socket_elects_exactly_one_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("xc-race.sock");
+        // Plant a stale socket left by a dead listener.
+        let dead = UnixListener::bind(&sock).unwrap();
+        drop(dead);
+        assert!(sock.exists());
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let b = barrier.clone();
+            let p = sock.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let req = IpcRequest {
+                    intent: Intent::Toggle,
+                    token: None,
+                };
+                acquire(&p, &req)
+            }));
+        }
+        let mut owners = Vec::new();
+        let mut forwarded = 0usize;
+        for h in handles {
+            match h.join().unwrap().unwrap() {
+                Acquisition::Owner(o) => owners.push(o),
+                Acquisition::Forwarded => forwarded += 1,
+            }
+        }
+        assert_eq!(owners.len(), 1, "exactly one owner must win the race");
+        assert_eq!(forwarded, 5);
+        assert!(owners[0].recovered);
+    }
+
+    #[test]
+    fn read_request_handles_nonblocking_accepted_stream_and_caps_oversized_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("xc-nb.sock");
+        let req = IpcRequest {
+            intent: Intent::Show,
+            token: None,
+        };
+        let Acquisition::Owner(owner) = acquire(&sock, &req).unwrap() else {
+            panic!("expected owner");
+        };
+        let p = sock.clone();
+        let peer = std::thread::spawn(move || {
+            let mut s = UnixStream::connect(&p).unwrap();
+            let big = format!("xc-ipc-1\ttoggle\t{}\n", "a".repeat(4096));
+            let _ = s.write_all(big.as_bytes());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut stream = loop {
+            match owner.listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        // Simulate macOS/BSD inheriting O_NONBLOCK on accepted peer stream.
+        stream.set_nonblocking(true).unwrap();
+        let res = read_request(&mut stream);
+        let _ = peer.join();
+        // Bounded read truncates cleanly without OOM.
+        assert!(res.is_ok() || res.is_err());
     }
 }

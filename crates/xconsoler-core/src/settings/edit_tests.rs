@@ -276,3 +276,62 @@ fn pointer_helpers_select_expand_edit_delete_and_insert_ime_text() {
     assert_eq!(after_del.expanded, None);
     assert!(new_store.aliases[0].shortcuts.len() < store.aliases[0].shortcuts.len());
 }
+
+#[test]
+fn super_d_does_not_delete_alias_and_noop_avoids_store_clone() {
+    let store = Store::default();
+    let st = new_for(Platform::Linux);
+    let super_d = key_press(
+        KeyCode::Char('d'),
+        KeyMods {
+            super_key: true,
+            ..KeyMods::NONE
+        },
+    );
+    let (_, mutated, eff) = handle_key_ref(&st, &store, super_d);
+    assert_eq!(eff, Effect::None);
+    assert!(mutated.is_none(), "Super+d must not delete or clone store");
+}
+
+#[test]
+fn super_and_ctrl_alt_keys_are_ignored_in_action_and_ime_clears_form_error() {
+    let mut app = crate::state::new(Store::default(), true);
+    let super_a = key_press(
+        KeyCode::Char('a'),
+        KeyMods {
+            super_key: true,
+            ..KeyMods::NONE
+        },
+    );
+    let ctrl_alt_a = key_press(
+        KeyCode::Char('a'),
+        KeyMods {
+            ctrl: true,
+            alt: true,
+            ..KeyMods::NONE
+        },
+    );
+    assert_eq!(crate::action::on_key(&app, super_a), crate::action::Action::Nop);
+    assert_eq!(crate::action::on_key(&app, ctrl_alt_a), crate::action::Action::Nop);
+
+    let mut st = new_for(Platform::Linux);
+    st = open_new_alias(&st);
+    st.form.as_mut().unwrap().error = Some("bad".to_string());
+    app.mode = crate::state::Mode::Settings(Box::new(st));
+    let ime = crate::ime::ImeState::default();
+    let _ = crate::app::apply_ime(
+        &mut app,
+        &ime,
+        &crate::input::ImeEvent::Commit("foo".to_string()),
+    );
+    if let crate::state::Mode::Settings(ref s) = app.mode {
+        assert_eq!(s.form.as_ref().unwrap().error, None);
+    } else {
+        panic!("expected Settings mode");
+    }
+    assert_eq!(
+        crate::hooks::exec_basename_cow("env /usr/bin/env FOO=1 /opt/bin/firefox/ --new-window")
+            .as_deref(),
+        Some("firefox")
+    );
+}

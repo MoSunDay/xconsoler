@@ -103,16 +103,57 @@ pub fn synthesize_remote_with_cancel(
         let preview = truncate_error(&resp.body);
         return Err(format!("tts remote HTTP {}: {preview}", resp.status));
     }
-    if resp.content_type.to_ascii_lowercase().contains("json")
-        || resp.body.first().copied() == Some(b'{')
+    let ct_low = resp.content_type.to_ascii_lowercase();
+    if ct_low.contains("json")
+        || ct_low.contains("text/html")
+        || ct_low.contains("text/plain")
+        || (!ct_low.starts_with("audio/") && looks_like_json_body(&resp.body))
     {
         let preview = truncate_error(&resp.body);
-        return Err(format!("tts remote returned JSON error: {preview}"));
+        return Err(format!("tts remote returned non-audio ({ct_low}): {preview}"));
+    }
+    if ct_low.contains("mpeg")
+        || ct_low.contains("mp3")
+        || ct_low.contains("ogg")
+        || ct_low.contains("opus")
+        || ct_low.contains("flac")
+        || is_compressed_audio(&resp.body, cfg.format)
+    {
+        return Err(format!(
+            "tts remote returned unsupported compressed audio ({ct_low}); configure wav/pcm"
+        ));
     }
     if resp.body.is_empty() {
         return Err("tts remote returned empty audio".to_string());
     }
     decode_audio_bytes(&resp.body, cfg.format, cfg.sample_rate)
+}
+
+fn looks_like_json_body(body: &[u8]) -> bool {
+    if body.first().copied() != Some(b'{') {
+        return false;
+    }
+    let sample = &body[..body.len().min(256)];
+    let mut end = sample.len();
+    while end > 0 && (sample[end - 1] & 0xC0) == 0x80 && end > sample.len().saturating_sub(4) {
+        end -= 1;
+    }
+    if end > 0 && sample[end - 1] >= 0xC0 {
+        end -= 1;
+    }
+    std::str::from_utf8(&sample[..end])
+        .is_ok_and(|prefix| prefix.contains(':') && prefix.contains('"'))
+}
+
+fn is_compressed_audio(bytes: &[u8], hint: TtsWireFormat) -> bool {
+    if bytes.starts_with(b"ID3") || bytes.starts_with(b"OggS") || bytes.starts_with(b"fLaC") {
+        return true;
+    }
+    if hint == TtsWireFormat::Pcm {
+        return false;
+    }
+    // MPEG-1/2 Layer III frame sync (`0xFFE0` mask with layer != 0)
+    bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 0x06) != 0
 }
 
 /// Decodes either RIFF/WAVE or raw s16le mono PCM bytes into [`TtsAudio`].
@@ -158,11 +199,17 @@ pub fn parse_wav_to_mono_s16le(wav: &[u8]) -> Result<TtsAudio, String> {
             if size < 16 || pos + 16 > wav.len() {
                 return Err("wav decode: truncated fmt chunk".to_string());
             }
-            fmt_audio = Some(u16::from_le_bytes([wav[pos], wav[pos + 1]]));
+            let raw_fmt = u16::from_le_bytes([wav[pos], wav[pos + 1]]);
             channels = u16::from_le_bytes([wav[pos + 2], wav[pos + 3]]);
             sample_rate =
                 u32::from_le_bytes([wav[pos + 4], wav[pos + 5], wav[pos + 6], wav[pos + 7]]);
             bits_per_sample = u16::from_le_bytes([wav[pos + 14], wav[pos + 15]]);
+            fmt_audio = if raw_fmt == 0xFFFE && size >= 40 && pos + 26 <= wav.len() {
+                // WAVE_FORMAT_EXTENSIBLE: SubFormat GUID starts at offset 24.
+                Some(u16::from_le_bytes([wav[pos + 24], wav[pos + 25]]))
+            } else {
+                Some(raw_fmt)
+            };
         } else if id == b"data" {
             let remaining = wav.len() - pos;
             let take = if size == 0 || size >= 0x7fff_0000 {
@@ -180,18 +227,17 @@ pub fn parse_wav_to_mono_s16le(wav: &[u8]) -> Result<TtsAudio, String> {
         pos += step;
     }
 
-    if fmt_audio != Some(1) {
+    let is_pcm16 = fmt_audio == Some(1) && bits_per_sample == 16;
+    let is_f32 = fmt_audio == Some(3) && bits_per_sample == 32;
+    if (!is_pcm16 && !is_f32) || channels == 0 || sample_rate < 8_000 {
         return Err(format!(
-            "wav decode: unsupported audio format {fmt_audio:?} (need PCM=1)"
-        ));
-    }
-    if bits_per_sample != 16 || channels == 0 || sample_rate < 8_000 {
-        return Err(format!(
-            "wav decode: unsupported PCM layout ({channels}ch, {bits_per_sample}bit, {sample_rate}Hz)"
+            "wav decode: unsupported WAV layout (fmt={fmt_audio:?}, {channels}ch, {bits_per_sample}bit, {sample_rate}Hz)"
         ));
     }
     let data = data_slice.ok_or_else(|| "wav decode: missing data chunk".to_string())?;
-    let pcm_s16le = if channels == 1 {
+    let pcm_s16le = if is_f32 {
+        downmix_f32_to_mono_s16le(data, usize::from(channels))
+    } else if channels == 1 {
         let even = data.len() & !1;
         data[..even].to_vec()
     } else {
@@ -206,7 +252,39 @@ pub fn parse_wav_to_mono_s16le(wav: &[u8]) -> Result<TtsAudio, String> {
     })
 }
 
+fn downmix_f32_to_mono_s16le(data: &[u8], channels: usize) -> Vec<u8> {
+    let frame_bytes = channels * 4;
+    let frames = data.len() / frame_bytes;
+    let mut out = Vec::with_capacity(frames * 2);
+    let inv_ch = 1.0 / (channels as f32);
+    for f in 0..frames {
+        let base = f * frame_bytes;
+        let mut sum = 0.0f32;
+        for c in 0..channels {
+            let off = base + c * 4;
+            let sample = f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            if sample.is_finite() {
+                sum += sample;
+            }
+        }
+        let s16 = ((sum * inv_ch).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&s16.to_le_bytes());
+    }
+    out
+}
+
 fn downmix_to_mono_s16le(data: &[u8], channels: usize) -> Vec<u8> {
+    if channels == 2 {
+        let pairs = data.as_chunks::<4>().0;
+        let mut out = Vec::with_capacity(pairs.len() * 2);
+        for &[l0, l1, r0, r1] in pairs {
+            let l = i32::from(i16::from_le_bytes([l0, l1]));
+            let r = i32::from(i16::from_le_bytes([r0, r1]));
+            let avg = ((l + r) >> 1) as i16;
+            out.extend_from_slice(&avg.to_le_bytes());
+        }
+        return out;
+    }
     let frame_bytes = channels * 2;
     let frames = data.len() / frame_bytes;
     let mut out = Vec::with_capacity(frames * 2);
@@ -256,6 +334,34 @@ mod tests {
         stream_wav[40..44].copy_from_slice(&0x7fff_f000u32.to_le_bytes());
         let parsed_stream = parse_wav_to_mono_s16le(&stream_wav).expect("stream wav");
         assert_eq!(parsed_stream.pcm_s16le, pcm);
+
+        // IEEE float32 WAV (fmt=3) decodes cleanly to mono s16le.
+        let mut f32_wav = Vec::new();
+        f32_wav.extend_from_slice(b"RIFF");
+        f32_wav.extend_from_slice(&44u32.to_le_bytes());
+        f32_wav.extend_from_slice(b"WAVE");
+        f32_wav.extend_from_slice(b"fmt ");
+        f32_wav.extend_from_slice(&16u32.to_le_bytes());
+        f32_wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        f32_wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        f32_wav.extend_from_slice(&16_000u32.to_le_bytes());
+        f32_wav.extend_from_slice(&64_000u32.to_le_bytes());
+        f32_wav.extend_from_slice(&4u16.to_le_bytes());
+        f32_wav.extend_from_slice(&32u16.to_le_bytes());
+        f32_wav.extend_from_slice(b"data");
+        f32_wav.extend_from_slice(&8u32.to_le_bytes());
+        f32_wav.extend_from_slice(&0.5f32.to_le_bytes());
+        f32_wav.extend_from_slice(&(-0.5f32).to_le_bytes());
+        let parsed_f32 = parse_wav_to_mono_s16le(&f32_wav).expect("f32 wav");
+        assert_eq!(parsed_f32.sample_rate, 16_000);
+        assert_eq!(parsed_f32.pcm_s16le.len(), 4);
+        assert!(is_compressed_audio(b"ID3\x03\x00", TtsWireFormat::Wav));
+        assert!(is_compressed_audio(b"OggS\x00", TtsWireFormat::Pcm));
+        assert!(!is_compressed_audio(b"RIFF\x00", TtsWireFormat::Wav));
+        // Raw PCM starting with 0xFF 0xE2 or 0x7B ('{') must not be false-rejected.
+        assert!(!is_compressed_audio(&[0xFF, 0xE2, 0x01, 0x02], TtsWireFormat::Pcm));
+        assert!(!looks_like_json_body(&[b'{', 0xFF, 0x80, 0x01]));
+        assert!(looks_like_json_body(br#"{"error":"bad"}"#));
     }
 
     #[test]

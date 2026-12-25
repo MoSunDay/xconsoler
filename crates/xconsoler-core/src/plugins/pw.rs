@@ -31,6 +31,11 @@ const DIGIT: &[u8] = b"0123456789";
 /// pasted there.
 const SPECIAL: &[u8] = b"!@#$%^&*-_=+?~";
 
+const SIMPLE_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+const MEDIUM_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const COMPLEX_ALPHABET: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*-_=+?~";
+
 /// A generation profile: which charsets are active and the default length.
 /// Plain data - a name, the active sets and the length an unspecified spec
 /// gets.
@@ -38,6 +43,7 @@ const SPECIAL: &[u8] = b"!@#$%^&*-_=+?~";
 pub struct Profile {
     pub name: &'static str,
     pub sets: &'static [&'static [u8]],
+    pub alphabet: &'static [u8],
     pub default_len: usize,
 }
 
@@ -45,6 +51,7 @@ pub struct Profile {
 pub const SIMPLE: Profile = Profile {
     name: "simple",
     sets: &[LOWER, DIGIT],
+    alphabet: SIMPLE_ALPHABET,
     default_len: 8,
 };
 
@@ -52,6 +59,7 @@ pub const SIMPLE: Profile = Profile {
 pub const MEDIUM: Profile = Profile {
     name: "medium",
     sets: &[LOWER, UPPER, DIGIT],
+    alphabet: MEDIUM_ALPHABET,
     default_len: 16,
 };
 
@@ -59,6 +67,7 @@ pub const MEDIUM: Profile = Profile {
 pub const COMPLEX: Profile = Profile {
     name: "complex",
     sets: &[LOWER, UPPER, DIGIT, SPECIAL],
+    alphabet: COMPLEX_ALPHABET,
     default_len: 32,
 };
 
@@ -157,12 +166,7 @@ pub fn build(req: &Request, entropy: &[u8]) -> Result<String, String> {
         let idx = below(entropy, &mut pos, set.len()).ok_or_else(|| exhausted(pos))?;
         chars.push(set[idx]);
     }
-    let alphabet: Vec<u8> = req
-        .profile
-        .sets
-        .iter()
-        .flat_map(|s| s.iter().copied())
-        .collect();
+    let alphabet = req.profile.alphabet;
     while chars.len() < req.len {
         let idx = below(entropy, &mut pos, alphabet.len()).ok_or_else(|| exhausted(pos))?;
         chars.push(alphabet[idx]);
@@ -171,7 +175,8 @@ pub fn build(req: &Request, entropy: &[u8]) -> Result<String, String> {
         let j = below(entropy, &mut pos, i + 1).ok_or_else(|| exhausted(pos))?;
         chars.swap(i, j);
     }
-    Ok(chars.into_iter().map(|b| b as char).collect())
+    // SAFETY: all bytes in `LOWER`/`UPPER`/`DIGIT`/`SPECIAL` are pure ASCII.
+    Ok(unsafe { String::from_utf8_unchecked(chars) })
 }
 
 /// Read `n` bytes from `/dev/urandom` (Linux and macOS both provide it).
@@ -218,6 +223,15 @@ pub fn default_def() -> AliasDef {
 /// the clipboard - a failed clipboard copy still succeeds (generation
 /// worked), the message just says so.
 pub fn run(input: &str) -> ExecOutcome {
+    run_with_clipboard(input, &crate::clipboard::copy)
+}
+
+/// Same as [`run`] but routes clipboard publication through a caller-supplied
+/// hook (e.g. `PlatformHooks::copy_clipboard`).
+pub fn run_with_clipboard(
+    input: &str,
+    copy: &dyn Fn(&str) -> Result<(), String>,
+) -> ExecOutcome {
     let req = match parse(input) {
         Ok(req) => req,
         Err(msg) => return ExecOutcome::Failure(msg),
@@ -226,7 +240,7 @@ pub fn run(input: &str) -> ExecOutcome {
         Ok(password) => password,
         Err(msg) => return ExecOutcome::Failure(msg),
     };
-    match crate::clipboard::copy(&password) {
+    match copy(&password) {
         Ok(()) => ExecOutcome::Success(format!("pw ok: {password} (copied)")),
         Err(err) => ExecOutcome::Success(format!("pw ok: {password} (copy failed: {err})")),
     }

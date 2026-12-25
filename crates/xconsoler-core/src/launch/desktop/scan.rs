@@ -1,8 +1,9 @@
 //! Finding the installed applications: XDG directories, Flatpak/Snap exports
 //! and macOS bundles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::cache;
@@ -38,21 +39,31 @@ pub fn scan(platform: Platform) -> Vec<Entry> {
     }
 }
 
-/// True when `program` names an executable file on `$PATH`. Spawning
-/// `which`/`command -v` would add a process per lookup and answer a
-/// different question (the user's shell aliases and functions).
+/// True when `program` names an executable file (either an absolute path per
+/// Desktop Entry `TryExec` spec, or a file on `$PATH`).
 pub fn on_path(program: &str) -> bool {
+    let p = Path::new(program);
+    if p.is_absolute() {
+        return is_executable(p);
+    }
     let Ok(path) = std::env::var("PATH") else {
         return false;
     };
     std::env::split_paths(&path).any(|dir| is_executable(&dir.join(program)))
 }
 
-/// Linux scan over explicit directories, in precedence order. Kept separate
-/// from the environment lookup so tests can drive it with temp dirs.
+/// Linux scan over explicit directories, in precedence order. Hoists locale
+/// resolution and `$PATH` directory splits, and lazily memoizes `TryExec=`
+/// probes so cold scans avoid stat'ing thousands of unrelated `/usr/bin` files.
 fn scan_dirs(dirs: &[PathBuf]) -> Vec<Entry> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut entries = Vec::new();
+    let locale = super::locale();
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let mut try_exec_memo: HashMap<String, bool> = HashMap::new();
+    let mut text_buf = String::with_capacity(4096);
     for dir in dirs {
         let Ok(reader) = fs::read_dir(dir) else {
             continue;
@@ -67,26 +78,35 @@ fn scan_dirs(dirs: &[PathBuf]) -> Vec<Entry> {
             let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
             };
-            // First directory wins; a Hidden file takes the id out of the
-            // list for good, the way the desktop spec masks lower entries.
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(&path) else {
+            text_buf.clear();
+            let Ok(mut file) = fs::File::open(&path) else {
                 continue;
             };
-            // One pass over the text: collect the fields, filter on them,
-            // then shape the survivor into an entry.
-            let raw = super::collect(&text, super::locale().as_deref());
-            // Hidden takes the id out of the menu for good; an entry that
-            // cannot run (no Exec command, no DBus activation) never shows.
+            if file.read_to_string(&mut text_buf).is_err() {
+                continue;
+            }
+            let raw = super::collect(&text_buf, locale.as_deref());
             if raw.hidden
                 || !(raw.exec.as_deref().is_some_and(|e| !e.trim().is_empty()) || raw.dbus)
             {
                 continue;
             }
             if let Some(binary) = raw.try_exec.as_deref().filter(|b| !b.is_empty()) {
-                if !on_path(binary) {
+                let exists = if let Some(&cached) = try_exec_memo.get(binary) {
+                    cached
+                } else {
+                    let ok = if Path::new(binary).is_absolute() {
+                        is_executable(Path::new(binary))
+                    } else {
+                        path_dirs.iter().any(|d| is_executable(&d.join(binary)))
+                    };
+                    try_exec_memo.insert(binary.to_string(), ok);
+                    ok
+                };
+                if !exists {
                     continue;
                 }
             }
@@ -198,11 +218,9 @@ fn is_app(path: &Path) -> bool {
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
-    path.is_file()
-        && path
-            .metadata()
-            .map(|meta| meta.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

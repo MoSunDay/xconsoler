@@ -138,28 +138,63 @@ pub fn rows(aliases: &[AliasDef], expanded: Option<usize>) -> Vec<Row> {
     out
 }
 
-/// One key transition over the whole page (list or form).
+/// One key transition over the whole page (list or form), returning an owned
+/// store (cloning only when callers require an owned `Store`).
 pub fn handle_key(st: &Settings, store: &Store, key: KeyPress) -> (Settings, Store, Effect) {
+    let (next, changed_store, effect) = handle_key_ref(st, store, key);
+    (next, changed_store.unwrap_or_else(|| store.clone()), effect)
+}
+
+/// Zero-clone key transition: returns `None` for the store when the key did
+/// not mutate `store` (navigation, expand/collapse, typing in forms, cancel).
+pub fn handle_key_ref(
+    st: &Settings,
+    store: &Store,
+    key: KeyPress,
+) -> (Settings, Option<Store>, Effect) {
     if !is_press(&key) {
-        return (st.clone(), store.clone(), Effect::None);
+        return (st.clone(), None, Effect::None);
     }
-    // ALT belongs to the launcher: the wake hotkey keeps working on this
-    // page, and without this guard its plain-char arms (Alt+D => delete)
-    // would fire instead. The wizard's input line is the exception: Alt+B /
-    // Alt+F must reach the form as word motions. Every other ALT key stays a
-    // no-op there too, because the form's plain-char arm excludes alt.
-    if key.mods.alt && st.form.is_none() {
-        return (st.clone(), store.clone(), Effect::None);
+    if (key.mods.alt || key.mods.super_key) && st.form.is_none() {
+        return (st.clone(), None, Effect::None);
     }
     match st.form.as_ref() {
-        Some(form) => form_key(st, form, store, key),
-        None => list_key(st, store, key),
+        Some(form) => form_key_ref(st, form, store, key),
+        None => list_key_ref(st, store, key),
     }
 }
 
-fn list_key(st: &Settings, store: &Store, key: KeyPress) -> (Settings, Store, Effect) {
-    let aliases = view(store);
-    let cur_rows = rows(&aliases, st.expanded);
+#[inline]
+fn row_count(aliases: &[AliasDef], expanded: Option<usize>) -> usize {
+    let mut n = aliases.len();
+    if let Some(idx) = expanded {
+        if let Some(def) = aliases.get(idx) {
+            n += def.triggers.len() + def.shortcuts.len();
+        }
+    }
+    n
+}
+
+fn clamp_cursor_fast(st: &mut Settings, aliases: &[AliasDef]) {
+    if let Some(e) = st.expanded {
+        if e >= aliases.len() {
+            st.expanded = None;
+        }
+    }
+    let len = row_count(aliases, st.expanded);
+    if len == 0 {
+        st.cursor = 0;
+    } else if st.cursor >= len {
+        st.cursor = len - 1;
+    }
+}
+
+fn list_key_ref(
+    st: &Settings,
+    store: &Store,
+    key: KeyPress,
+) -> (Settings, Option<Store>, Effect) {
+    let aliases = &store.aliases;
     let mut next = Settings {
         form: None,
         cursor: st.cursor,
@@ -167,39 +202,79 @@ fn list_key(st: &Settings, store: &Store, key: KeyPress) -> (Settings, Store, Ef
         status: None,
         platform: st.platform,
     };
-    let mut store = store.clone();
-    let mut effect = Effect::None;
     let ctrl = key.mods.ctrl;
 
+    // Fast path for navigation / exit / expand keys: zero `Vec<Row>` or `Store` allocations.
     match key.code {
-        KeyCode::Char('c') if ctrl => effect = Effect::Quit,
-        KeyCode::Char('d') if ctrl => effect = Effect::Quit,
-        KeyCode::Esc => effect = Effect::Back,
-        KeyCode::Char('q') if !ctrl => effect = Effect::Back,
-        KeyCode::Up => next.cursor = move_sel(&cur_rows, st.cursor, -1),
-        KeyCode::Down => next.cursor = move_sel(&cur_rows, st.cursor, 1),
-        KeyCode::Char('k') if !ctrl => next.cursor = move_sel(&cur_rows, st.cursor, -1),
-        KeyCode::Char('j') if !ctrl => next.cursor = move_sel(&cur_rows, st.cursor, 1),
-        KeyCode::Enter | KeyCode::Right => next.expanded = toggle(&cur_rows, st),
-        // ← is a pure collapse: it never opens a different alias by accident.
-        KeyCode::Left => next.expanded = None,
-        KeyCode::Char('n') if !ctrl => next.form = Some(settings_form::new_alias(st.platform)),
-        KeyCode::Char('s') if !ctrl => {
-            next.form = selected_alias(&cur_rows, st, &aliases)
-                .map(|name| settings_form::new_shortcut(&name))
+        KeyCode::Char('c') if ctrl => return (next, None, Effect::Quit),
+        KeyCode::Char('d') if ctrl => return (next, None, Effect::Quit),
+        KeyCode::Esc => return (next, None, Effect::Back),
+        KeyCode::Char('q') if !ctrl => return (next, None, Effect::Back),
+        KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+            let len = row_count(aliases, st.expanded);
+            if len > 0 {
+                let cur = st.cursor.min(len - 1);
+                next.cursor = cur.saturating_sub(1);
+            } else {
+                next.cursor = 0;
+            }
+            clamp_cursor_fast(&mut next, aliases);
+            return (next, None, Effect::None);
         }
-        KeyCode::Char('t') if !ctrl => {
-            next.form = selected_alias(&cur_rows, st, &aliases)
-                .map(|name| settings_form::new_trigger(&name))
+        KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+            let len = row_count(aliases, st.expanded);
+            if len > 0 {
+                let cur = st.cursor.min(len - 1);
+                next.cursor = (cur + 1).min(len - 1);
+            } else {
+                next.cursor = 0;
+            }
+            clamp_cursor_fast(&mut next, aliases);
+            return (next, None, Effect::None);
         }
-        KeyCode::Char('e') if !ctrl => next.form = edit_form(&cur_rows, st, &aliases),
-        KeyCode::Char('d') if !ctrl => {
-            effect = delete_row(&cur_rows, st, &mut store, &mut next);
+        KeyCode::Left => {
+            next.expanded = None;
+            clamp_cursor_fast(&mut next, aliases);
+            return (next, None, Effect::None);
+        }
+        KeyCode::Char('n') if !ctrl => {
+            next.form = Some(settings_form::new_alias(st.platform));
+            clamp_cursor_fast(&mut next, aliases);
+            return (next, None, Effect::None);
         }
         _ => {}
     }
-    clamp_cursor(&mut next, &view(&store));
-    (next, store, effect)
+
+    let cur_rows = rows(aliases, st.expanded);
+    let mut mutated_store: Option<Store> = None;
+    let mut effect = Effect::None;
+
+    match key.code {
+        KeyCode::Enter | KeyCode::Right => next.expanded = toggle(&cur_rows, st),
+        KeyCode::Char('s') if !ctrl => {
+            next.form = selected_alias(&cur_rows, st, aliases)
+                .map(|name| settings_form::new_shortcut(&name))
+        }
+        KeyCode::Char('t') if !ctrl => {
+            next.form = selected_alias(&cur_rows, st, aliases)
+                .map(|name| settings_form::new_trigger(&name))
+        }
+        KeyCode::Char('e') if !ctrl => next.form = edit_form(&cur_rows, st, aliases),
+        KeyCode::Char('d') if !ctrl => {
+            let mut cloned = store.clone();
+            effect = delete_row(&cur_rows, st, &mut cloned, &mut next);
+            if effect != Effect::None {
+                mutated_store = Some(cloned);
+            }
+        }
+        _ => {}
+    }
+    let final_aliases = mutated_store
+        .as_ref()
+        .map(|s| s.aliases.as_slice())
+        .unwrap_or(aliases);
+    clamp_cursor_fast(&mut next, final_aliases);
+    (next, mutated_store, effect)
 }
 
 /// Enter/→ expands the selected alias (or collapses when already open,
@@ -257,6 +332,7 @@ fn edit_form(rows: &[Row], st: &Settings, aliases: &[AliasDef]) -> Option<Form> 
 }
 
 /// Move by `delta`, clamped into `rows`.
+#[cfg(test)]
 fn move_sel(rows: &[Row], cur: usize, delta: i32) -> usize {
     if rows.is_empty() {
         return 0;
@@ -336,7 +412,12 @@ fn delete_row(rows: &[Row], st: &Settings, store: &mut Store, next: &mut Setting
     }
 }
 
-fn form_key(st: &Settings, form: &Form, store: &Store, key: KeyPress) -> (Settings, Store, Effect) {
+fn form_key_ref(
+    st: &Settings,
+    form: &Form,
+    store: &Store,
+    key: KeyPress,
+) -> (Settings, Option<Store>, Effect) {
     let (next_form, outcome) = settings_form::handle_key(form, store, key);
     let list = |form: Option<Form>, status: Option<(bool, String)>| Settings {
         form,
@@ -346,25 +427,10 @@ fn form_key(st: &Settings, form: &Form, store: &Store, key: KeyPress) -> (Settin
         platform: st.platform,
     };
     match outcome {
-        FormOutcome::Active => (
-            list(Some(next_form), st.status.clone()),
-            store.clone(),
-            Effect::None,
-        ),
-        FormOutcome::Quit => (
-            list(Some(next_form), st.status.clone()),
-            store.clone(),
-            Effect::Quit,
-        ),
-        FormOutcome::Cancel => (list(None, None), store.clone(), Effect::None),
-        FormOutcome::Submit(sub) => (
-            // Every wizard result travels as a data-carrying effect: the
-            // caller applies it through the shared `alias::` helpers, saves,
-            // and reports the outcome on the list's status line.
-            list(None, None),
-            store.clone(),
-            effect_of(sub),
-        ),
+        FormOutcome::Active => (list(Some(next_form), st.status.clone()), None, Effect::None),
+        FormOutcome::Quit => (list(Some(next_form), st.status.clone()), None, Effect::Quit),
+        FormOutcome::Cancel => (list(None, None), None, Effect::None),
+        FormOutcome::Submit(sub) => (list(None, None), None, effect_of(sub)),
     }
 }
 
@@ -398,16 +464,15 @@ fn effect_of(sub: Submission) -> Effect {
     }
 }
 
-/// Keep the cursor inside the (possibly shrunken) row list.
+/// Keep the cursor inside the (possibly shrunken) row list without allocating `Vec<Row>`.
 fn clamp_cursor(st: &mut Settings, aliases: &[AliasDef]) {
-    let len = rows(aliases, st.expanded).len();
-    st.cursor = st.cursor.min(len.saturating_sub(1));
+    clamp_cursor_fast(st, aliases);
 }
 
 /// Re-clamp the cursor after the store changed outside this module: the
 /// effect path applies shortcut/command edits between two key transitions.
 pub fn reclamp(st: &mut Settings, store: &Store) {
-    clamp_cursor(st, &view(store));
+    clamp_cursor_fast(st, &store.aliases);
 }
 
 #[path = "settings/pointer.rs"]

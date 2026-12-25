@@ -252,6 +252,7 @@ fn run_sherpa(
     if data_dir.is_dir() {
         argv.push(format!("--vits-data-dir={}", data_dir.display()));
     }
+    argv.push("--".to_string());
     argv.push(text.to_string());
     let _ = run_cli_capture_stdout(&argv, None, timeout_ms, should_stop)?;
     let wav = fs::read(&tmp.path).map_err(|err| format!("sherpa-tts read wav: {err}"))?;
@@ -282,6 +283,7 @@ fn run_say(
         argv.push("-v".to_string());
         argv.push(v.to_string());
     }
+    argv.push("--".to_string());
     argv.push(text.to_string());
     let _ = run_cli_capture_stdout(&argv, None, timeout_ms, should_stop)?;
     let wav = fs::read(&tmp.path).map_err(|err| format!("macos say read wav: {err}"))?;

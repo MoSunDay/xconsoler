@@ -20,18 +20,21 @@ pub(crate) struct RowView {
     pub target: HitTarget,
 }
 
-/// Build `(section_title, rows, selected_index, highlight_query)` from `app`
-/// reusing precomputed `cands`.
-pub(crate) fn collect_rows_with_candidates(
+/// Build `(section_title, total_rows, visible_rows, selected_index, highlight_query)`
+/// materializing [`RowView`] structs ONLY for the visible window `start..start+visible`.
+pub(crate) fn collect_visible_rows_with_candidates(
     app: &App,
     cands: &[Candidate],
+    visible: usize,
+    scroll_offset: usize,
     theme: &CuiTheme,
-) -> (String, Vec<RowView>, usize, String) {
+) -> (String, usize, usize, Vec<(usize, RowView)>, usize, String) {
     let p = theme.palette;
     if let Some(sel) = app.palette {
         let items = commands::palette_items(&app.input);
         let total = items.len();
         let selected = sel.min(total.saturating_sub(1));
+        let start = crate::layout::scroll_window(total, visible, selected, scroll_offset);
         let query = if app.input.starts_with(':') || app.input.starts_with('/') {
             app.input.trim().to_string()
         } else {
@@ -40,27 +43,37 @@ pub(crate) fn collect_rows_with_candidates(
         let rows = items
             .into_iter()
             .enumerate()
-            .map(|(i, spec)| RowView {
-                glyph: ":",
-                glyph_color: p.warn,
-                primary: spec.token.to_string(),
-                secondary: spec.desc.to_string(),
-                target: HitTarget::PaletteRow(i),
+            .skip(start)
+            .take(visible)
+            .map(|(i, spec)| {
+                (
+                    i,
+                    RowView {
+                        glyph: ":",
+                        glyph_color: p.warn,
+                        primary: spec.token.to_string(),
+                        secondary: spec.desc.to_string(),
+                        target: HitTarget::PaletteRow(i),
+                    },
+                )
             })
             .collect();
-        return (format!("commands · {total}"), rows, selected, query);
+        return (format!("commands · {total}"), total, start, rows, selected, query);
     }
 
     let total = cands.len();
     let selected = if app.cursor < total { app.cursor } else { 0 };
+    let start = crate::layout::scroll_window(total, visible, selected, scroll_offset);
     let title = format_candidate_title(app, cands);
     let query = highlight_token(app);
     let rows = cands
         .iter()
         .enumerate()
-        .map(|(i, c)| build_candidate_row(app, i, c, theme))
+        .skip(start)
+        .take(visible)
+        .map(|(i, c)| (i, build_candidate_row(app, i, c, theme)))
         .collect();
-    (title, rows, selected, query)
+    (title, total, start, rows, selected, query)
 }
 
 fn format_candidate_title(app: &App, cands: &[Candidate]) -> String {
@@ -162,37 +175,86 @@ fn build_candidate_row(app: &App, idx: usize, cand: &Candidate, theme: &CuiTheme
 }
 
 /// Compute per-char highlight flags for `query` inside `text` (case-insensitive
-/// contiguous substring preferred, falling back to subsequence matching).
+/// contiguous substring preferred, falling back to subsequence matching;
+/// handles multi-char Unicode lowercase mappings via origin index tracking).
 pub(crate) fn matched_char_mask(query: &str, text: &str) -> Vec<bool> {
-    let t_chars: Vec<char> = text.chars().collect();
-    let mut mask = vec![false; t_chars.len()];
+    if query.is_ascii() && text.is_ascii() && query.len() <= 128 && text.len() <= 128 {
+        let mut mask = vec![false; text.len()];
+        let mut q_buf = [0u8; 128];
+        let mut q_len = 0usize;
+        for &b in query.trim().as_bytes() {
+            if !b.is_ascii_whitespace() {
+                q_buf[q_len] = b.to_ascii_lowercase();
+                q_len += 1;
+            }
+        }
+        if q_len == 0 || text.is_empty() {
+            return mask;
+        }
+        let mut t_buf = [0u8; 128];
+        for (dst, &src) in t_buf.iter_mut().zip(text.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let t_slice = &t_buf[..text.len()];
+        let q_slice = &q_buf[..q_len];
+        if q_len <= t_slice.len() {
+            for start in 0..=(t_slice.len() - q_len) {
+                if &t_slice[start..start + q_len] == q_slice {
+                    mask[start..start + q_len].fill(true);
+                    return mask;
+                }
+            }
+        }
+        let mut qi = 0usize;
+        let mut hits = [0u8; 128];
+        for (ti, &ch) in t_slice.iter().enumerate() {
+            if qi < q_len && ch == q_slice[qi] {
+                hits[qi] = ti as u8;
+                qi += 1;
+            }
+        }
+        if qi == q_len {
+            for &ti in &hits[..q_len] {
+                mask[ti as usize] = true;
+            }
+        }
+        return mask;
+    }
+    let t_count = text.chars().count();
+    let mut mask = vec![false; t_count];
     let q_low: Vec<char> = query
         .trim()
         .chars()
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect();
-    if q_low.is_empty() || t_chars.is_empty() {
+    if q_low.is_empty() || t_count == 0 {
         return mask;
     }
-    let t_low: Vec<char> = t_chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
+    let mut t_low: Vec<char> = Vec::with_capacity(t_count);
+    let mut t_origin: Vec<usize> = Vec::with_capacity(t_count);
+    for (ti, c) in text.chars().enumerate() {
+        for lc in c.to_lowercase() {
+            t_low.push(lc);
+            t_origin.push(ti);
+        }
+    }
 
     if q_low.len() <= t_low.len() {
         for start in 0..=(t_low.len() - q_low.len()) {
             if t_low[start..start + q_low.len()] == q_low[..] {
-                mask[start..start + q_low.len()].fill(true);
+                for &ti in &t_origin[start..start + q_low.len()] {
+                    mask[ti] = true;
+                }
                 return mask;
             }
         }
     }
     let mut qi = 0;
     let mut hits = Vec::with_capacity(q_low.len());
-    for (ti, &ch) in t_low.iter().enumerate() {
+    for (fi, &ch) in t_low.iter().enumerate() {
         if qi < q_low.len() && ch == q_low[qi] {
-            hits.push(ti);
+            hits.push(t_origin[fi]);
             qi += 1;
         }
     }

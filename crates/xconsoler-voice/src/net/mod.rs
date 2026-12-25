@@ -2,6 +2,8 @@
 //! ASR and TTS clients.
 
 pub mod auth;
+pub mod chunked;
+mod conn_pool;
 pub mod http;
 pub mod http_raw;
 pub mod http_stream;

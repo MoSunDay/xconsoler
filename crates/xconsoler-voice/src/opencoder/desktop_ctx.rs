@@ -215,38 +215,60 @@ fn probe_wayland_socket(runtime_dir: &str) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn run_ior_desktop_probe(subcmd: &str) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
     let mut cmd = Command::new("ior-desktop");
     cmd.arg(subcmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     ensure_desktop_env(&mut cmd);
     let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Drain stdout concurrently on a background thread so outputs > 64 KiB
+    // cannot fill the OS pipe buffer and deadlock `try_wait()`.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.by_ref().take(512 * 1024).read_to_end(&mut buf);
+        buf
+    });
     let deadline = Instant::now() + WINDOW_PROBE_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&output.stdout).into_owned());
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_probe_group(&mut child);
+                    let _ = reader.join();
                     return None;
                 }
                 std::thread::sleep(WINDOW_POLL_TICK);
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_probe_group(&mut child);
+                let _ = reader.join();
                 return None;
             }
         }
+    };
+    let bytes = reader.join().ok()?;
+    if !status.success() {
+        return None;
     }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn kill_probe_group(child: &mut std::process::Child) {
+    let pgid = format!("-{}", child.id());
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", pgid.as_str()])
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(target_os = "linux")]

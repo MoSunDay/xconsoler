@@ -310,17 +310,21 @@ fn paint_input_text(
     let p = theme.palette;
     let sz = theme.typo.font_size_px;
     let caret_idx = textedit::clamp(&app.input, app.caret);
-    let before: String = app.input.chars().take(caret_idx).collect();
-    let after: String = app.input.chars().skip(caret_idx).collect();
+    let split = app
+        .input
+        .char_indices()
+        .nth(caret_idx)
+        .map_or(app.input.len(), |(b, _)| b);
+    let (before, after) = app.input.split_at(split);
     let preedit = view.ime.preedit.as_str();
     let composing = !preedit.is_empty();
     let ghost = (!composing)
         .then(|| matcher_app::ghost_completion(app, cands))
         .flatten();
 
-    let before_px = font::measure_text(fonts, &before, sz, FontRole::Mono);
+    let before_px = font::measure_text(fonts, before, sz, FontRole::Mono);
     let preedit_px = font::measure_text(fonts, preedit, sz, FontRole::Mono);
-    let after_px = font::measure_text(fonts, &after, sz, FontRole::Mono);
+    let after_px = font::measure_text(fonts, after, sz, FontRole::Mono);
     let caret_rel = before_px + preedit_px;
     let caret_w = if after.is_empty() && ghost.is_none() {
         font::measure_text(fonts, " ", sz, FontRole::Mono).clamp(6, 9)
@@ -353,9 +357,9 @@ fn paint_input_text(
     }
 
     let caret_rect = Rect {
-        x: pen_x.clamp(field.x, field.x + field.w.saturating_sub(2) as i32),
+        x: pen_x.clamp(field.x, field.x + field.w.saturating_sub(caret_w) as i32),
         y: body_y.saturating_sub(1),
-        w: caret_w,
+        w: caret_w.min(field.w),
         h: body_h.saturating_add(2).min(field.h),
     };
     scene.caret_rect = Some(caret_rect);

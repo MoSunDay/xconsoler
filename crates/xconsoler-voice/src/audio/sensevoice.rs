@@ -27,6 +27,8 @@ pub const DEFAULT_THREADS: u32 = 2;
 pub const DEFAULT_TIMEOUT_MS: u64 = 20_000;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_SV_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SV_STDERR_BYTES: usize = 256 * 1024;
 
 /// Raw `[voice.asr]` knobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,21 +221,37 @@ pub fn transcribe_with_hotwords(
     wav: &[u8],
     hotwords: &[SherpaHotwordEntry],
 ) -> Result<String, String> {
+    transcribe_with_hotwords_and_cancel(settings, wav, hotwords, &|| false)
+}
+
+/// Runs one local transcription with optional hotwords and ≤20 ms cancel polling.
+pub fn transcribe_with_hotwords_and_cancel(
+    settings: &SenseVoiceSettings,
+    wav: &[u8],
+    hotwords: &[SherpaHotwordEntry],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    if cancelled() {
+        return Err("cancelled".to_string());
+    }
     let wav_path = temp_wav::write(wav).map_err(|err| format!("sensevoice temp wav: {err}"))?;
     let hw_path = if settings.hotwords_support.is_supported() && !hotwords.is_empty() {
         let formatted = sherpa_hotwords::format_hotwords_file(hotwords, DEFAULT_LOCAL_HOTWORDS_MAX);
         if formatted.is_empty() {
             None
         } else {
-            Some(
-                sherpa_hotwords::write_private_hotwords_file(&formatted)
-                    .map_err(|err| format!("sensevoice temp hotwords: {err}"))?,
-            )
+            match sherpa_hotwords::write_private_hotwords_file(&formatted) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    let _ = fs::remove_file(&wav_path);
+                    return Err(format!("sensevoice temp hotwords: {err}"));
+                }
+            }
         }
     } else {
         None
     };
-    let result = run_offline(settings, &wav_path, hw_path.as_deref());
+    let result = run_offline(settings, &wav_path, hw_path.as_deref(), cancelled);
     let _ = fs::remove_file(&wav_path);
     if let Some(path) = hw_path {
         let _ = fs::remove_file(&path);
@@ -245,13 +263,20 @@ fn run_offline(
     settings: &SenseVoiceSettings,
     wav_path: &Path,
     hotwords_file: Option<&Path>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let argv = build_argv_with_hotwords(settings, wav_path, hotwords_file, DEFAULT_HOTWORDS_SCORE);
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|err| format!("sensevoice spawn {}: {err}", argv[0]))?;
     let stdout = child
@@ -262,34 +287,40 @@ fn run_offline(
         .stderr
         .take()
         .ok_or_else(|| "sensevoice missing stderr pipe".to_string())?;
-    let stdout_reader = read_on_thread(stdout);
-    let stderr_reader = read_on_thread(stderr);
+    let stdout_reader = read_on_thread(stdout, MAX_SV_STDOUT_BYTES);
+    let stderr_reader = read_on_thread(stderr, MAX_SV_STDERR_BYTES);
 
     let deadline = Instant::now() + Duration::from_millis(settings.timeout_ms.max(1));
-    let status = loop {
+    let mut outcome: Result<ExitStatus, String> = Err(format!(
+        "sensevoice timed out after {}ms",
+        settings.timeout_ms
+    ));
+    loop {
+        if cancelled() {
+            kill_group(&mut child);
+            outcome = Err("cancelled".to_string());
+            break;
+        }
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                outcome = Ok(status);
+                break;
+            }
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
+                kill_group(&mut child);
+                break;
             }
             Ok(None) => std::thread::sleep(POLL_INTERVAL),
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("sensevoice wait: {err}"));
+                kill_group(&mut child);
+                outcome = Err(format!("sensevoice wait: {err}"));
+                break;
             }
         }
-    };
-    let Some(status) = status else {
-        return Err(format!(
-            "sensevoice timed out after {}ms",
-            settings.timeout_ms
-        ));
-    };
+    }
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
+    let status = outcome?;
     if !status.success() {
         return Err(format!(
             "sensevoice exit {}: {}",
@@ -306,10 +337,47 @@ fn run_offline(
     })
 }
 
-fn read_on_thread(mut stream: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: valid negative process-group id created via `process_group(0)`
+            // and standard POSIX `SIGKILL` (9) before reaping `child`.
+            unsafe {
+                let _ = kill(-(pid as std::os::raw::c_int), 9);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn read_on_thread(
+    mut stream: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
-        let _ = stream.read_to_end(&mut out);
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = max_bytes.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         out
     })
 }

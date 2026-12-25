@@ -6,14 +6,12 @@ use crate::scene::FontRole;
 
 use super::canvas::{rect, rect_contains, RectF};
 use super::palette::SiriPhase;
-use super::text_wrap::{text_display_cols, wrap_text_lines};
 
 const CARD_PAD_X: f32 = 16.0;
 const CARD_PAD_Y: f32 = 14.0;
 const SHADOW_PAD_X: f32 = 22.0;
 const SHADOW_PAD_TOP: f32 = 18.0;
 const SHADOW_PAD_BOTTOM: f32 = 28.0;
-const VOICE_WRAP_COLS: usize = 50;
 const VOICE_MIN_CARD_W: f32 = 340.0;
 const VOICE_MAX_CARD_W: f32 = 520.0;
 
@@ -168,17 +166,23 @@ pub fn layout_voice_card(
     let mut chip_y = badge_rect.y + badge_h + 7.0;
     let mut max_chip_right = header_left;
     let chip_h = 20.0;
+    let max_chip_w = (max_header_right - header_left).max(60.0);
     for (hint, action) in &model.hints {
         if hint.trim().is_empty() {
             continue;
         }
         let (key_opt, label_text) = split_keycap_hint(hint);
         if let Some(key_text) = key_opt {
+            let max_key_text_w = ((max_chip_w * 0.55) - 10.0).max(16.0);
+            let key_text =
+                font::elide_to_px(fonts, &key_text, 11, FontRole::Mono, max_key_text_w as u32);
             let (kw_txt, kh_txt) = measure_ui(fonts, &key_text, 11, FontRole::Mono);
+            let kw = (kw_txt + 10.0).min(max_chip_w * 0.55);
+            let max_lbl_w = (max_chip_w - kw - 5.0).max(20.0);
+            let label_text = font::elide_to_px(fonts, &label_text, 11, FontRole::Ui, max_lbl_w as u32);
             let (lw_txt, lh_txt) = measure_ui(fonts, &label_text, 11, FontRole::Ui);
-            let kw = kw_txt + 10.0;
             let kh = 18.0;
-            let total_w = kw + 5.0 + lw_txt;
+            let total_w = (kw + 5.0 + lw_txt).min(max_chip_w);
             if chip_x > header_left && chip_x + total_w > max_header_right {
                 chip_x = header_left;
                 chip_y += chip_h + 6.0;
@@ -196,8 +200,15 @@ pub fn layout_voice_card(
             chip_x += total_w + 10.0;
             max_chip_right = max_chip_right.max(chip_x - 10.0);
         } else {
+            let label_text = font::elide_to_px(
+                fonts,
+                &label_text,
+                11,
+                FontRole::Ui,
+                (max_chip_w - 14.0).max(20.0) as u32,
+            );
             let (hw_txt, hh_txt) = measure_ui(fonts, &label_text, 11, FontRole::Ui);
-            let cw = hw_txt + 14.0;
+            let cw = (hw_txt + 14.0).min(max_chip_w);
             if chip_x > header_left && chip_x + cw > max_header_right {
                 chip_x = header_left;
                 chip_y += chip_h + 6.0;
@@ -216,8 +227,12 @@ pub fn layout_voice_card(
 
     let header_right = (badge_rect.x + badge_rect.w).max(max_chip_right);
     let mut needed_w = (header_right - card_x) + CARD_PAD_X;
-    let header_bottom = (chip_y + if chips.is_empty() { 0.0 } else { chip_h })
-        .max(card_y + CARD_PAD_Y + orb_radius * 2.0);
+    let chips_bottom = if chips.is_empty() {
+        badge_rect.y + badge_h
+    } else {
+        chip_y + chip_h
+    };
+    let header_bottom = chips_bottom.max(card_y + CARD_PAD_Y + orb_radius * 2.0);
     let orb_center = (
         card_x + CARD_PAD_X + orb_radius,
         card_y + CARD_PAD_Y + (header_bottom - (card_y + CARD_PAD_Y)) * 0.5,
@@ -237,35 +252,32 @@ pub fn layout_voice_card(
     let sub_pad_y = 8.0;
     let line_gap = 3.0;
     for blk in &model.blocks {
-        let prefix_cols = text_display_cols(&blk.label);
-        let wrapped = wrap_text_lines(
-            &blk.body,
-            VOICE_WRAP_COLS,
-            prefix_cols,
-            blk.max_lines,
-            blk.keep_tail,
-        );
-        if wrapped.is_empty() {
-            continue;
-        }
         let (lw, lh) = if blk.label.is_empty() {
             (0.0, 0.0)
         } else {
             measure_ui(fonts, &blk.label, 13, FontRole::Ui)
         };
         let max_text_w = VOICE_MAX_CARD_W - CARD_PAD_X * 2.0 - sub_pad_x * 2.0;
+        let first_prefix_w = if blk.label.is_empty() { 0.0 } else { lw + 3.0 };
+        let wrapped = wrap_text_lines_px(
+            fonts,
+            &blk.body,
+            14,
+            FontRole::Ui,
+            (max_text_w - first_prefix_w).max(60.0),
+            max_text_w.max(60.0),
+            blk.max_lines,
+            blk.keep_tail,
+        );
+        if wrapped.is_empty() {
+            continue;
+        }
         let mut label_pos = (card_x + CARD_PAD_X + sub_pad_x, cur_y + sub_pad_y);
         let mut line_y = cur_y + sub_pad_y;
         let mut block_max_w = 0.0_f32;
         let mut laid_lines = Vec::with_capacity(wrapped.len());
-        for (idx, raw_line) in wrapped.into_iter().enumerate() {
-            let prefix_w = if idx == 0 && !blk.label.is_empty() {
-                lw + 3.0
-            } else {
-                0.0
-            };
-            let avail_w = (max_text_w - prefix_w).max(60.0);
-            let line = font::elide_to_px(fonts, &raw_line, 14, FontRole::Ui, avail_w as u32);
+        for (idx, line) in wrapped.into_iter().enumerate() {
+            let prefix_w = if idx == 0 { first_prefix_w } else { 0.0 };
             let (bw, bh) = measure_ui(fonts, &line, 14, FontRole::Ui);
             let lx = card_x + CARD_PAD_X + sub_pad_x + prefix_w;
             block_max_w = block_max_w.max(prefix_w + bw);
@@ -330,4 +342,128 @@ pub fn hit_test_voice_chip(scene: &VoiceScene, lx: f32, ly: f32) -> VoiceChipAct
         }
     }
     VoiceChipAction::None
+}
+
+/// Keep the trailing portion of `text` so `…<tail>` fits within `max_px`
+/// (preserves newest live speech tokens when `keep_tail == true`).
+fn trim_front_to_px(
+    fonts: &CuiFontStack,
+    text: &str,
+    px: u32,
+    role: FontRole,
+    max_px: f32,
+) -> String {
+    let ell_w = font::char_advance_f32(fonts, '…', px, role);
+    let budget = (max_px - ell_w).max(0.0);
+    let mut used = 0.0_f32;
+    let mut start_byte = text.len();
+    for (byte_idx, ch) in text.char_indices().rev() {
+        let cw = font::char_advance_f32(fonts, ch, px, role);
+        if used + cw > budget {
+            break;
+        }
+        used += cw;
+        start_byte = byte_idx;
+    }
+    format!("…{}", text[start_byte..].trim_start())
+}
+
+fn is_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】' | '》'
+            | ',' | '.' | '!' | '?' | ';' | ':' | ')' | ']'
+    )
+}
+
+/// Wraps `body` directly against exact unrounded `f32` glyph advances with
+/// ASCII word-boundary protection and closing-punctuation orphan prevention.
+#[allow(clippy::too_many_arguments)]
+fn wrap_text_lines_px(
+    fonts: &CuiFontStack,
+    body: &str,
+    px: u32,
+    role: FontRole,
+    first_w: f32,
+    cont_w: f32,
+    max_lines: usize,
+    keep_tail: bool,
+) -> Vec<String> {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut limit_w = first_w;
+
+    for raw_line in body.replace('\r', "").split('\n') {
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            limit_w = cont_w;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for ch in trimmed.chars() {
+            let cw = font::char_advance_f32(fonts, ch, px, role);
+            if !cur.is_empty()
+                && cur_w + cw > limit_w
+                && !(is_closing_punct(ch) && cur_w <= limit_w)
+            {
+                // Prefer breaking at the last ASCII space inside `cur` for Latin words.
+                if !ch.is_whitespace() && ch.is_ascii_alphanumeric() {
+                    if let Some(sp) = cur.rfind(' ') {
+                        let tail = &cur[sp + 1..];
+                        let tail_w: f32 = tail
+                            .chars()
+                            .map(|c| font::char_advance_f32(fonts, c, px, role))
+                            .sum();
+                        if tail_w + cw <= cont_w {
+                            let tail_owned = tail.to_string();
+                            cur.truncate(sp);
+                            lines.push(std::mem::take(&mut cur));
+                            cur = tail_owned;
+                            cur_w = tail_w;
+                            limit_w = cont_w;
+                            cur.push(ch);
+                            cur_w += cw;
+                            continue;
+                        }
+                    }
+                }
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
+                limit_w = cont_w;
+                if ch.is_whitespace() {
+                    continue;
+                }
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.len() <= max_lines {
+        return lines;
+    }
+    if keep_tail {
+        let mut kept = lines.split_off(lines.len() - max_lines);
+        if let Some(first) = kept.first_mut() {
+            *first = trim_front_to_px(fonts, first.trim(), px, role, first_w);
+        }
+        kept
+    } else {
+        lines.truncate(max_lines);
+        let w = if lines.len() == 1 { first_w } else { cont_w };
+        if let Some(last) = lines.last_mut() {
+            let with_dots = format!("{}…", last.trim_end());
+            *last = font::elide_to_px(fonts, &with_dots, px, role, w as u32);
+        }
+        lines
+    }
 }

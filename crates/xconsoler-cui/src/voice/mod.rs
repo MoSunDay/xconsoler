@@ -7,11 +7,13 @@
 pub mod anim;
 pub mod canvas;
 pub mod color;
+pub mod fast_math;
 pub mod glass;
 pub mod layout;
 pub mod palette;
 pub mod render;
 pub mod sdf;
+pub mod simd_blend;
 pub mod siri_orb;
 pub mod siri_wave;
 pub mod text_wrap;

@@ -171,6 +171,12 @@ pub fn start(runtime: &mut OpencoderRuntime) -> u32 {
     reap_finished(runtime);
     stash_old_handles(runtime);
     close_pcm_feed(runtime);
+    // Synchronize teardown of any previous stopped session's threads before
+    // opening a new recorder / PipeWire AEC module so rapid stop->start cannot
+    // race two capture pipelines on the same microphone device.
+    for h in runtime.zombies.drain(..) {
+        let _ = h.join();
+    }
     state::clear_view(&mut runtime.view);
 
     let signals = Arc::new(signals::new_signals());

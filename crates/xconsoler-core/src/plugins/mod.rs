@@ -22,8 +22,17 @@ pub fn is_native(template: &str) -> bool {
 
 /// Dispatch a plugin template to its backend.
 pub fn run_native(template: &str, input: &str) -> ExecOutcome {
+    run_native_with_clipboard(template, input, &crate::clipboard::copy)
+}
+
+/// Dispatch a plugin template using a caller-supplied clipboard hook.
+pub fn run_native_with_clipboard(
+    template: &str,
+    input: &str,
+    copy: &dyn Fn(&str) -> Result<(), String>,
+) -> ExecOutcome {
     if pw::is_native(template) {
-        return pw::run(input);
+        return pw::run_with_clipboard(input, copy);
     }
     ExecOutcome::Failure(format!("unknown native plugin: {template}"))
 }

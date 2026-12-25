@@ -101,6 +101,7 @@ pub fn apply_ime(app: &mut App, ime_state: &ImeState, event: &ImeEvent) -> ImeSt
                 let (input, caret) = crate::textedit::insert_str(&form.input, form.caret, &text);
                 form.input = input;
                 form.caret = caret;
+                form.error = None;
             }
         }
     }
@@ -184,7 +185,7 @@ fn set_input_at(app: &mut App, s: String, caret: usize) {
 
 /// Move the selection by `delta`, clamped into the candidate list.
 fn move_sel(app: &mut App, delta: i32) {
-    let len = state::candidates(app).len();
+    let len = state::candidate_count(app);
     if len == 0 {
         app.cursor = 0;
         return;
@@ -274,7 +275,7 @@ fn quick_select(
     }
     if idx < state::candidates(app).len() {
         app.cursor = idx;
-        crate::run::execute_with_hooks(app, platform, path, hooks, activation_token);
+        crate::run::execute_selected_candidate(app, platform, path, hooks, activation_token);
     }
 }
 

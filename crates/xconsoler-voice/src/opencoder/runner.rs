@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use super::desktop_ctx;
 use super::oc_env;
 use super::parse::{
-    build_argv, extract_progress_line, extract_session_id, pick_error_detail, strip_ansi,
-    take_valid_utf8,
+    build_argv, extract_progress_line, extract_session_id, new_ansi_stripper, pick_error_detail,
+    strip_ansi, strip_ansi_chunk, take_valid_utf8, AnsiStripper,
 };
 use super::settings::OpencoderSettings;
 
@@ -19,6 +19,8 @@ const POLL_TICK: Duration = Duration::from_millis(40);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const SIGINT_GRACE: Duration = Duration::from_millis(2_000);
 const TERM_GRACE: Duration = Duration::from_millis(150);
+const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERR_LINE_BYTES: usize = 16 * 1024;
 
 /// Inputs for one `opencoder run` turn.
 pub struct TurnRequest<'a> {
@@ -70,6 +72,7 @@ enum PipeMsg {
 
 struct StreamState {
     output: String,
+    ansi: AnsiStripper,
     err_lines: Vec<String>,
     session_id: Option<String>,
     out_eof: bool,
@@ -100,6 +103,7 @@ where
     let deadline = Instant::now() + Duration::from_millis(req.settings.timeout_ms.max(5_000));
     let mut state = StreamState {
         output: String::new(),
+        ansi: new_ansi_stripper(),
         err_lines: Vec::new(),
         session_id: None,
         out_eof: false,
@@ -181,8 +185,19 @@ where
     }
 
     if let Some(err) = hard_abort {
-        let _ = out_handle.join();
-        let _ = err_handle.join();
+        drop(pipe_rx);
+        let grace_until = Instant::now() + Duration::from_millis(50);
+        while (!out_handle.is_finished() || !err_handle.is_finished())
+            && Instant::now() < grace_until
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if out_handle.is_finished() {
+            let _ = out_handle.join();
+        }
+        if err_handle.is_finished() {
+            let _ = err_handle.join();
+        }
         return Err(err);
     }
     if state.out_eof {
@@ -229,7 +244,19 @@ fn apply_pipe_msg<FOut: FnMut(&str), FProg: FnMut(&str)>(
 ) {
     match msg {
         PipeMsg::OutChunk(chunk) => {
-            state.output.push_str(&strip_ansi(&chunk));
+            let clean = strip_ansi_chunk(&mut state.ansi, &chunk);
+            if state.output.len() < MAX_OUTPUT_BYTES {
+                let room = MAX_OUTPUT_BYTES - state.output.len();
+                if clean.len() <= room {
+                    state.output.push_str(&clean);
+                } else {
+                    let mut cut = room;
+                    while cut > 0 && !clean.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    state.output.push_str(&clean[..cut]);
+                }
+            }
             let trimmed = state.output.trim();
             if !trimmed.is_empty() {
                 on_output(trimmed);
@@ -314,13 +341,19 @@ fn spawn_stderr_reader(
         .name("xc-oc-stderr".to_string())
         .spawn(move || {
             let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
+            let mut raw = Vec::with_capacity(256);
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                raw.clear();
+                match (&mut reader)
+                    .take(MAX_ERR_LINE_BYTES as u64)
+                    .read_until(b'\n', &mut raw)
+                {
                     Ok(0) => break,
                     Ok(_) => {
-                        let _ = tx.send(PipeMsg::ErrLine(line.clone()));
+                        let line = String::from_utf8_lossy(&raw).into_owned();
+                        if tx.send(PipeMsg::ErrLine(line)).is_err() {
+                            break;
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -331,44 +364,57 @@ fn spawn_stderr_reader(
         .expect("spawn stderr reader")
 }
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
+}
+
+#[cfg(unix)]
+const SIGINT: std::os::raw::c_int = 2;
+#[cfg(unix)]
+const SIGKILL: std::os::raw::c_int = 9;
+#[cfg(unix)]
+const SIGTERM: std::os::raw::c_int = 15;
+
+#[cfg(unix)]
+fn send_pgid_signal(child: &Child, sig: std::os::raw::c_int) {
+    let pid = child.id();
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: valid negative process-group id created via `process_group(0)`
+        // and standard POSIX signal number before reaping `child`.
+        unsafe {
+            let _ = kill(-(pid as std::os::raw::c_int), sig);
+        }
+    }
+}
+
 fn send_sigint_to_child(child: &Child) {
     #[cfg(unix)]
-    {
-        let pid = child.id().to_string();
-        send_signal("-INT", &pid);
-    }
+    send_pgid_signal(child, SIGINT);
     #[cfg(not(unix))]
-    {
-        let _ = child;
-    }
+    let _ = child;
 }
 
 fn kill_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
-        let pgid = format!("-{}", child.id());
-        send_signal("-TERM", &pgid);
+        send_pgid_signal(child, SIGTERM);
         let until = Instant::now() + TERM_GRACE;
+        let mut exited = false;
         while Instant::now() < until {
             if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
+                exited = true;
+                break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        send_signal("-KILL", &pgid);
+        // Only SIGKILL the process group while `child` has NOT been reaped;
+        // once `try_wait()` reaps the leader, its PID/PGID may be recycled by the OS.
+        if exited {
+            return;
+        }
+        send_pgid_signal(child, SIGKILL);
     }
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[cfg(unix)]
-fn send_signal(sig: &str, target: &str) {
-    #[cfg(target_os = "macos")]
-    let args = [sig, target];
-    #[cfg(not(target_os = "macos"))]
-    let args = [sig, "--", target];
-    let _ = Command::new("kill")
-        .args(args)
-        .stderr(Stdio::null())
-        .status();
 }

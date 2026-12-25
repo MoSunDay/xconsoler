@@ -123,10 +123,13 @@ fn try_pbcopy(text: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    };
     let status = child.wait().map_err(|e| e.to_string())?;
+    write_res?;
     if status.success() {
         Ok(())
     } else {
@@ -161,10 +164,13 @@ fn try_wl_copy(text: &str) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    }
+    let write_res = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    };
     let status = child.wait().map_err(|e| e.to_string())?;
+    write_res?;
     if status.success() {
         Ok(())
     } else {
@@ -241,11 +247,23 @@ fn pidfile_path() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         std::path::PathBuf::from(dir).join("xconsoler-clipboard-serve.pid")
     } else {
-        std::env::temp_dir().join(format!(
-            "xconsoler-clipboard-serve-{}.pid",
-            std::process::id()
-        ))
+        let uid = current_uid_tag();
+        std::env::temp_dir().join(format!("xconsoler-clipboard-serve-{uid}.pid"))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn current_uid_tag() -> String {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(uid) = rest.split_whitespace().next() {
+                    return uid.to_string();
+                }
+            }
+        }
+    }
+    std::env::var("USER").unwrap_or_else(|_| "user".to_string())
 }
 
 /// Terminate a prior X11 selection-holder child only when `/proc/<pid>/cmdline`
@@ -293,10 +311,16 @@ fn replace_and_spawn_server(text: &str) -> std::io::Result<()> {
         .process_group(0)
         .spawn()?;
     let _ = std::fs::write(&pidfile, format!("{}\n", child.id()));
-    if let Some(stdin) = child.stdin.as_mut() {
+    if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    drop(child);
+    // Reap detached selection holder asynchronously so long-lived hosts never
+    // accumulate `<defunct>` zombie processes on repeated X11 copies.
+    let _ = std::thread::Builder::new()
+        .name("xc-clip-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 

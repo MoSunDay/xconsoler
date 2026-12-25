@@ -40,6 +40,9 @@ pub fn toggle_expand_row(st: &Settings, store: &Store, row: usize) -> Settings {
 
 /// Pointer helper: open the new-alias wizard for the active platform.
 pub fn open_new_alias(st: &Settings) -> Settings {
+    if st.form.is_some() {
+        return st.clone();
+    }
     Settings {
         form: Some(settings_form::new_alias(st.platform)),
         status: None,
@@ -49,6 +52,9 @@ pub fn open_new_alias(st: &Settings) -> Settings {
 
 /// Pointer helper: open the context-matching edit wizard for `row`.
 pub fn open_edit_row(st: &Settings, store: &Store, row: usize) -> Settings {
+    if st.form.is_some() {
+        return st.clone();
+    }
     let aliases = view(store);
     let cur_rows = rows(&aliases, st.expanded);
     let mut next = select_row(st, store, row);
@@ -58,6 +64,9 @@ pub fn open_edit_row(st: &Settings, store: &Store, row: usize) -> Settings {
 
 /// Pointer helper: open the add-shortcut wizard for `row`'s parent alias.
 pub fn open_add_shortcut_row(st: &Settings, store: &Store, row: usize) -> Settings {
+    if st.form.is_some() {
+        return st.clone();
+    }
     let aliases = view(store);
     let cur_rows = rows(&aliases, st.expanded);
     let mut next = select_row(st, store, row);

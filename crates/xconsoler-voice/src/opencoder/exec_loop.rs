@@ -130,11 +130,12 @@ pub fn run(
         let display_cmd = combined.clone();
         let fallback_preamble =
             (session_id.is_none() && prompt_file.is_none()).then_some(startup_prompt.as_str());
+        let carried_for_turn = carry_unpersisted.take();
         let prompt = format_turn_prompt(
             &combined,
             fallback_preamble,
             is_steer,
-            carry_unpersisted.take().as_deref(),
+            carried_for_turn.as_deref(),
         );
         eprintln!(
             "xconsoler-voice: turn #{turn_count} {} (session={}) -> {display_cmd}",
@@ -271,7 +272,10 @@ pub fn run(
                     session_id = Some(s);
                 }
                 if session_id.is_none() {
-                    carry_unpersisted = Some(display_cmd);
+                    carry_unpersisted = Some(match carried_for_turn {
+                        Some(prev) => format!("{prev}\n{display_cmd}"),
+                        None => display_cmd,
+                    });
                 }
                 eprintln!(
                     "xconsoler-voice: turn #{turn_count} steered (session={})",
@@ -365,22 +369,29 @@ fn stage_prompt_file(prompt: &str) -> Option<TempPromptFile> {
         return None;
     }
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "xconsoler-opencoder-prompt-{}-{seq}.txt",
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("xconsoler-opencoder-prompt-{pid}-{seq}.txt"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if file.write_all(trimmed.as_bytes()).is_err() {
+                    let _ = fs::remove_file(&path);
+                    return None;
+                }
+                return Some(TempPromptFile { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let mut file = opts.open(&path).ok()?;
-    if file.write_all(trimmed.as_bytes()).is_err() {
-        let _ = fs::remove_file(&path);
-        return None;
-    }
-    Some(TempPromptFile { path })
+    None
 }

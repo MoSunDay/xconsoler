@@ -11,7 +11,7 @@ use calloop::{LoopHandle, RegistrationToken};
 use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::output::OutputState;
 use smithay_client_toolkit::registry::RegistryState;
-use smithay_client_toolkit::seat::keyboard::Modifiers;
+use smithay_client_toolkit::seat::keyboard::{Modifiers, RepeatInfo};
 use smithay_client_toolkit::seat::SeatState;
 use smithay_client_toolkit::shm::Shm;
 use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat, wl_surface, wl_touch};
@@ -21,7 +21,7 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use xconsoler_core::app as core_app;
 use xconsoler_core::clipboard;
 use xconsoler_core::hooks::{AppCandidateMeta, PlatformHooks};
-use xconsoler_core::ime::DismissOutcome;
+use xconsoler_core::ime::{self as core_ime, DismissOutcome};
 use xconsoler_core::input::{ImeEvent, KeyPress};
 use xconsoler_core::platform::Platform;
 use xconsoler_core::state::App;
@@ -31,7 +31,7 @@ use xconsoler_cui::{
 };
 
 use crate::activation::ActivationDriver;
-use crate::async_exec::ExecFinished;
+use crate::async_exec::{ExecFinished, ExecSnapshot};
 use crate::backdrop::BackdropSurface;
 use crate::ime::{self as wl_ime, ImeDriver};
 use crate::keyboard::KeyboardAction;
@@ -80,6 +80,9 @@ pub struct WaylandState {
     pub active_touch: Option<(i32, bool, f32, f32)>,
     pub keyboard_focus: bool,
     pub had_keyboard_focus: bool,
+    pub ime_committed_on_leave: bool,
+    pub repeat_info: RepeatInfo,
+    pub pending_exec_snapshot: Option<ExecSnapshot>,
     pub app: App,
     pub view: CuiViewState,
     pub scene: CuiScene,
@@ -133,6 +136,7 @@ fn arm_frame_watchdog(st: &mut WaylandState) {
 
 /// Request clean exit once (`quit_code` is sticky so shutdown cannot be cancelled).
 pub fn request_quit(st: &mut WaylandState, code: i32) {
+    crate::runner_exec::cancel_pending_activation(st);
     if st.quit_code.is_none() {
         st.quit_code = Some(code);
     }
@@ -151,14 +155,20 @@ pub fn render_if_dirty(st: &mut WaylandState) {
         arm_frame_watchdog(st);
         return;
     }
-    st.scene = build_scene(&st.app, &st.view, &st.fonts, &st.theme);
-    wl_ime::sync_cursor_rect(&mut st.ime_driver, st.scene.caret_rect);
+    if !surface::has_free_slot(&st.popup) {
+        // Skip scene construction & rasterization when both SHM halves are
+        // still held by the compositor; `wl_buffer.release` will repaint.
+        let _ = st.conn.flush();
+        return;
+    }
+    let next_scene = build_scene(&st.app, &st.view, &st.fonts, &st.theme);
+    wl_ime::sync_cursor_rect(&mut st.ime_driver, next_scene.caret_rect);
 
-    match surface::present_scene(
+    match surface::present_scene_owned(
         &mut st.popup,
         &st.compositor,
         &st.shm,
-        &st.scene,
+        next_scene,
         &st.fonts,
         st.first_frame,
         &st.qh,
@@ -176,7 +186,7 @@ pub fn render_if_dirty(st: &mut WaylandState) {
                 );
             }
             if st.first_frame {
-                st.frame_pending = true;
+                st.frame_pending = st.popup.frame_cb_armed;
             } else {
                 // Pre-warm unloaded CJK fallback faces off-thread right after
                 // Frame 1 maps so the first Chinese keystroke never stalls UI.
@@ -207,12 +217,19 @@ pub fn handle_keyboard_action(st: &mut WaylandState, act: KeyboardAction) {
             if st.paste_in_flight {
                 return;
             }
-            st.paste_in_flight = true;
             let tx = st.paste_tx.clone();
-            std::thread::spawn(move || {
-                let text = clipboard::read_text().unwrap_or_default();
-                let _ = tx.send(text);
-            });
+            let spawned = std::thread::Builder::new()
+                .name("xc-wl-paste".to_string())
+                .spawn(move || {
+                    let text = std::panic::catch_unwind(|| {
+                        clipboard::read_text().unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                    let _ = tx.send(text);
+                });
+            if spawned.is_ok() {
+                st.paste_in_flight = true;
+            }
         }
         KeyboardAction::Key(kp) => handle_key_press(st, kp),
     }
@@ -224,11 +241,14 @@ pub fn handle_paste_ready(st: &mut WaylandState, text: &str) {
         return;
     }
     if cui_apply_paste(&mut st.app, text, st.platform, &st.store_path, &st.hooks) {
+        xconsoler_cui::views::sync_scroll_offset(&st.app, &mut st.view, &st.theme);
         st.dirty = true;
     }
 }
 
 fn handle_key_press(st: &mut WaylandState, kp: KeyPress) {
+    st.ime_committed_on_leave = false;
+    let was_composing = core_ime::is_composing(&st.view.ime);
     let out = apply_key_press(
         &mut st.app,
         &mut st.view,
@@ -237,11 +257,20 @@ fn handle_key_press(st: &mut WaylandState, kp: KeyPress) {
         &st.store_path,
         &st.hooks,
     );
+    xconsoler_cui::views::sync_scroll_offset(&st.app, &mut st.view, &st.theme);
+    if was_composing && !core_ime::is_composing(&st.view.ime) {
+        wl_ime::reset_preedit(&mut st.ime_driver);
+    }
+    if matches!(st.app.mode, xconsoler_core::state::Mode::Settings(_))
+        || kp.code == xconsoler_core::input::KeyCode::Esc
+    {
+        crate::runner_exec::cancel_pending_activation(st);
+    }
     if out.dirty {
         st.dirty = true;
     }
     if out.trigger_execute {
-        dispatch_execute(st);
+        crate::runner_exec::dispatch_execute_mode(st, out.execute_selected);
     }
     if out.quit {
         request_quit(st, 0);
@@ -250,10 +279,14 @@ fn handle_key_press(st: &mut WaylandState, kp: KeyPress) {
 
 /// Apply one [`ImeEvent`] to `(app, view.ime)`.
 pub fn handle_ime_event(st: &mut WaylandState, event: &ImeEvent) {
+    st.ime_committed_on_leave = false;
     let next = core_app::apply_ime(&mut st.app, &st.view.ime, event);
     let committed = matches!(event, ImeEvent::Commit(s) if !s.is_empty());
     if next != st.view.ime || committed {
         st.view.ime = next;
+        if committed {
+            xconsoler_cui::views::sync_scroll_offset(&st.app, &mut st.view, &st.theme);
+        }
         st.dirty = true;
     }
 }
@@ -263,6 +296,16 @@ pub fn handle_focus_change(st: &mut WaylandState, has_focus: bool) {
     let had = st.had_keyboard_focus;
     st.keyboard_focus = has_focus;
     st.had_keyboard_focus = has_focus;
+    if has_focus {
+        st.ime_committed_on_leave = false;
+    } else if st.ime_committed_on_leave {
+        // `zwp_text_input_v3::Leave` just committed active preedit for this
+        // paired focus-loss transition; keep the launcher open instead of
+        // closing it on the immediately following `wl_keyboard::Leave`.
+        st.ime_committed_on_leave = false;
+        return;
+    }
+    let was_composing = core_ime::is_composing(&st.view.ime);
     let out = apply_focus_change(
         &mut st.app,
         &mut st.view,
@@ -270,6 +313,10 @@ pub fn handle_focus_change(st: &mut WaylandState, has_focus: bool) {
         has_focus,
         st.close_on_focus_loss,
     );
+    if was_composing && !core_ime::is_composing(&st.view.ime) {
+        wl_ime::reset_preedit(&mut st.ime_driver);
+        xconsoler_cui::views::sync_scroll_offset(&st.app, &mut st.view, &st.theme);
+    }
     if out.dirty {
         st.dirty = true;
     }
@@ -283,6 +330,7 @@ pub fn handle_ipc_request(st: &mut WaylandState, req: IpcRequest) {
     if let Some(tok) = req.token {
         st.forwarded_token = Some(tok);
     }
+    let was_composing = core_ime::is_composing(&st.view.ime);
     let out = apply_ipc_intent(
         &mut st.app,
         &mut st.view,
@@ -290,6 +338,12 @@ pub fn handle_ipc_request(st: &mut WaylandState, req: IpcRequest) {
         st.platform,
         st.quit_code.is_some(),
     );
+    if was_composing && !core_ime::is_composing(&st.view.ime) {
+        wl_ime::reset_preedit(&mut st.ime_driver);
+    }
+    if matches!(st.app.mode, xconsoler_core::state::Mode::Settings(_)) {
+        crate::runner_exec::cancel_pending_activation(st);
+    }
     if out.dirty {
         st.dirty = true;
     }
@@ -308,6 +362,7 @@ pub fn handle_host_signal(st: &mut WaylandState, sig: HostSignal) {
         }
         HostSignal::ReloadFonts(fonts) => {
             st.fonts = fonts;
+            surface::invalidate_damage(&mut st.popup);
             st.dirty = true;
         }
         HostSignal::UpdateApps(apps) => {
@@ -327,7 +382,10 @@ pub fn handle_host_signal(st: &mut WaylandState, sig: HostSignal) {
 pub fn handle_backdrop_click(st: &mut WaylandState) {
     match pointer::handle_backdrop_dismiss(&mut st.app, &mut st.view) {
         DismissOutcome::Close => request_quit(st, 0),
-        DismissOutcome::CommitPreedit => st.dirty = true,
+        DismissOutcome::CommitPreedit => {
+            wl_ime::reset_preedit(&mut st.ime_driver);
+            st.dirty = true;
+        }
         DismissOutcome::KeepOpen => {}
     }
 }
